@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "generator": "car_engine_generator",
+  "license": "CC0-1.0",
+  "source_audio": [],
+  "artifacts": [
+    {
+      "file": "assets/sfx/engine_idle.wav",
+      "command": "python3 -m car_engine_generator engine_idle.wav --engine inline4 --mode idle --duration 3 --start-rpm 850 --end-rpm 850 --throttle 0.22 --variation 0.08 --seed 20260716 --peak-db -7",
+      "duration_seconds": 3.0,
+      "sha256": "d35b9b9ebaaf4167512aaf706ed43ff5c25b5890a85a4d4ac5c04f37a4f532af"
+    },
+    {
+      "file": "assets/sfx/engine_power.wav",
+      "command": "python3 -m car_engine_generator engine_power.wav --engine inline4 --mode idle --duration 3 --start-rpm 3600 --end-rpm 3600 --throttle 0.78 --variation 0.08 --seed 20260717 --peak-db -5",
+      "duration_seconds": 3.0,
+      "sha256": "4ff22fb18fae87bb852b6720fd64433afc7eb1fd34f84dd0eeb3147f871298a6"
+    }
+  ]
+}

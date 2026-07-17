@@ -1,0 +1,156 @@
+{
+  "generator": "vehicle_foley_generator",
+  "command": "pack",
+  "format": "mono 44100 Hz signed 16-bit PCM WAV",
+  "artifacts": [
+    {
+      "file": "tire_roll.wav",
+      "cue": "roll",
+      "loop": true,
+      "seed": 20260724,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "surface": "asphalt",
+        "speed": 0.6,
+        "duration": 2.0,
+        "intensity": 0.85
+      },
+      "duration_seconds": 2.0,
+      "peak_dbfs": -8.0,
+      "rms_dbfs": -19.833,
+      "sha256": "bf56c5404fca49e568e79f9c4ccc62f63edc07efe119583585bf798c87cd97b3"
+    },
+    {
+      "file": "nitro_loop.wav",
+      "cue": "nitro",
+      "loop": true,
+      "seed": 20261734,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "duration": 2.0,
+        "intensity": 0.85
+      },
+      "duration_seconds": 2.0,
+      "peak_dbfs": -5.0,
+      "rms_dbfs": -10.69,
+      "sha256": "204fdd0d82889bc934d225c0465b62c553b9718c2f4823aec3aae42a9b4aa68b"
+    },
+    {
+      "file": "boost.wav",
+      "cue": "boost",
+      "loop": false,
+      "seed": 20262738,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "intensity": 0.85
+      },
+      "duration_seconds": 1.547506,
+      "peak_dbfs": -3.0,
+      "rms_dbfs": -12.336,
+      "sha256": "a5b18ea0a3a9c206ad6724f7f7d378d4aeacdc9e7f3503105723c2ea29de47a0"
+    },
+    {
+      "file": "jump_takeoff.wav",
+      "cue": "takeoff",
+      "loop": false,
+      "seed": 20263754,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "surface": "asphalt",
+        "speed": 0.9,
+        "intensity": 0.85
+      },
+      "duration_seconds": 1.555011,
+      "peak_dbfs": -3.0,
+      "rms_dbfs": -16.449,
+      "sha256": "556234a35525acb1128b44562f9e512e41efb280e013a39c2cdaf315b51572d8"
+    },
+    {
+      "file": "jump_landing.wav",
+      "cue": "landing",
+      "loop": false,
+      "seed": 20264763,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "surface": "asphalt",
+        "speed": 0.9,
+        "intensity": 0.85
+      },
+      "duration_seconds": 1.8,
+      "peak_dbfs": -1.5,
+      "rms_dbfs": -16.324,
+      "sha256": "2f9703aa1e04f511fb581656d832e791ba2d4b77abd26ec011840a79511487fe"
+    },
+    {
+      "file": "traffic_impact.wav",
+      "cue": "collision",
+      "loop": false,
+      "seed": 20265774,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "intensity": 0.7
+      },
+      "duration_seconds": 1.414989,
+      "peak_dbfs": -1.0,
+      "rms_dbfs": -23.955,
+      "sha256": "f01ac85d69ff22b051f5d62acacbc811462ac5e8bd59152540149410026e073d",
+      "renderer": "crash_generator",
+      "sources": [
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_slam_01.wav",
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_sheet_06.wav"
+      ]
+    },
+    {
+      "file": "crash.wav",
+      "cue": "crash",
+      "loop": false,
+      "seed": 20266774,
+      "variation": 1,
+      "options": {
+        "vehicle": "sedan",
+        "surface": "asphalt",
+        "intensity": 1.0
+      },
+      "duration_seconds": 3.7,
+      "peak_dbfs": -0.5,
+      "rms_dbfs": -22.968,
+      "sha256": "a560ce79bbc3174faeecb06aa834d8ab01b3967d57cb06289c8192b95c47ffb6",
+      "renderer": "crash_generator",
+      "sources": [
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_slam_01.wav",
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_sheet_05.wav",
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_sheet_04.wav",
+        "aircraft_spacecraft_generator/sources/rubberduck_metal_sheet_01.wav",
+        "projectile_sounds/sources/rubberduck_sfx2_metal_hit_02.wav",
+        "projectile_sounds/sources/rubberduck_break_metal_falling_04.wav",
+        "projectile_sounds/sources/rubberduck_sfx2_metal_05.wav",
+        "projectile_sounds/sources/rubberduck_break_metal_hit_03.wav",
+        "projectile_sounds/sources/rubberduck_sfx2_metal_04.wav",
+        "projectile_sounds/sources/rubberduck_sfx2_metal_02.wav",
+        "projectile_sounds/sources/rubberduck_sfx2_metal_03.wav",
+        "projectile_sounds/sources/rubberduck_break_metal_hit_01.wav",
+        "projectile_sounds/sources/rubberduck_break_metal_falling_02.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_09.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_08.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_07.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_06.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_05.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_03.wav",
+        "stone_noise_generator/sources/rubberduck_break_rock_falling_04.wav"
+      ]
+    }
+  ],
+  "delegated_provenance": {
+    "projectile_sounds": "projectile_sounds/sources/provenance.json",
+    "stone_noise_generator": "stone_noise_generator/sources/provenance.json",
+    "wood_noise_generator": "wood_noise_generator/sources/provenance.json",
+    "aircraft_spacecraft_generator": "aircraft_spacecraft_generator/sources/provenance.json"
+  },
+  "pack": "pleb-driver-runtime"
+}
