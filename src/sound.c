@@ -1,17 +1,12 @@
 /* Optional banked audio: four continuously controlled layers plus one-shots. */
 #include "pleb_driver.h"
-#include "pcm_mixer.h"
+#include "pcmmix_bank.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-typedef struct {
-    int16_t *data;
-    size_t frames;
-} PdSample;
 
 static const char *const sample_names[PD_SOUND_COUNT] = {
     [PD_SOUND_ENGINE_IDLE] = "engine_idle.wav",
@@ -25,7 +20,7 @@ static const char *const sample_names[PD_SOUND_COUNT] = {
     [PD_SOUND_CRASH] = "crash.wav",
 };
 
-static PdSample samples[PD_SOUND_COUNT];
+static pcmmix_bank sound_bank;
 static pcmmix mixer;
 static bool mixer_started;
 static bool muted;
@@ -70,15 +65,15 @@ static void sound_paths_init(const char *argv0)
         (void)snprintf(asset_root, sizeof asset_root, "%s", candidate);
 }
 
-static bool load_one(pd_sound_id id, bool report)
+static bool load_one(pcmmix_bank *bank, pd_sound_id id, bool report)
 {
     char path[1024];
     char error[256];
     (void)snprintf(path, sizeof path, "%s/sfx/%s", asset_root,
                    sample_names[id]);
-    samples[id].data = pcmmix_wav_load(path, &samples[id].frames,
-                                       error, sizeof error);
-    if (samples[id].data) return true;
+    if (pcmmix_bank_load_wav(bank, (uint32_t)id, 0u, path, 1.0f, 1.0f,
+                             error, sizeof error))
+        return true;
     if (report)
         (void)fprintf(stderr, "invalid or missing sound: %s (%s)\n", path,
                       error);
@@ -91,9 +86,10 @@ bool pd_sound_init(const char *argv0)
     bool loaded = true;
 
     if (mixer_started) return true;
+    (void)pcmmix_bank_init(&sound_bank, PD_SOUND_COUNT, 0x50445256u);
     sound_paths_init(argv0);
     for (int id = 0; id < PD_SOUND_COUNT; ++id)
-        if (!load_one((pd_sound_id)id, false)) loaded = false;
+        if (!load_one(&sound_bank, (pd_sound_id)id, false)) loaded = false;
     pcmmix_options_init(&options);
     options.max_voices = 20;
     if (pcmmix_start(&mixer, &options)) {
@@ -109,10 +105,7 @@ void pd_sound_shutdown(void)
     if (mixer_started) pcmmix_stop(&mixer);
     mixer_started = false;
     for (int i = 0; i < 4; ++i) loop_handles[i] = -1;
-    for (int id = 0; id < PD_SOUND_COUNT; ++id) {
-        pcmmix_wav_free(samples[id].data);
-        samples[id] = (PdSample){0};
-    }
+    pcmmix_bank_clear(&sound_bank);
     edge_state_ready = false;
 }
 
@@ -123,23 +116,19 @@ void pd_sound_emergency_stop(void)
 
 void pd_sound_play(pd_sound_id id, float volume, float pitch)
 {
-    pcmmix_sample clip;
-    if (!mixer_started || id < 0 || id >= PD_SOUND_COUNT ||
-        !samples[id].data)
-        return;
-    clip = (pcmmix_sample){samples[id].data, samples[id].frames};
-    (void)pcmmix_play(&mixer, &clip, volume, pitch);
+    if (!mixer_started || id < 0 || id >= PD_SOUND_COUNT) return;
+    (void)pcmmix_bank_play(&mixer, &sound_bank, (uint32_t)id,
+                           volume, pitch);
 }
 
 static void set_loop(int slot, pd_sound_id id, float volume, float pitch)
 {
-    pcmmix_sample clip;
-    if (!mixer_started || !samples[id].data) return;
+    if (!mixer_started) return;
     if (loop_handles[slot] > 0 &&
         pcmmix_voice_set(&mixer, loop_handles[slot], volume, pitch))
         return;
-    clip = (pcmmix_sample){samples[id].data, samples[id].frames};
-    loop_handles[slot] = pcmmix_loop(&mixer, &clip, volume, pitch);
+    loop_handles[slot] = pcmmix_bank_loop(&mixer, &sound_bank,
+                                          (uint32_t)id, volume, pitch);
 }
 
 void pd_sound_update(void)
@@ -191,14 +180,12 @@ void pd_sound_set_muted(bool value)
 bool pd_sound_validate_assets(const char *argv0)
 {
     bool valid = true;
+    pcmmix_bank validation;
+
+    (void)pcmmix_bank_init(&validation, PD_SOUND_COUNT, 1u);
     sound_paths_init(argv0);
-    for (int id = 0; id < PD_SOUND_COUNT; ++id) {
-        PdSample sample = {0};
-        PdSample saved = samples[id];
-        samples[id] = sample;
-        if (!load_one((pd_sound_id)id, true)) valid = false;
-        pcmmix_wav_free(samples[id].data);
-        samples[id] = saved;
-    }
+    for (int id = 0; id < PD_SOUND_COUNT; ++id)
+        if (!load_one(&validation, (pd_sound_id)id, true)) valid = false;
+    pcmmix_bank_clear(&validation);
     return valid;
 }
