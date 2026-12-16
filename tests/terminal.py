@@ -55,13 +55,20 @@ def exercise(binary, directory, enhanced, delayed=False):
             if select.select([master], [], [], .1)[0]:
                 stream.extend(os.read(master, 65536))
 
-    def frame():
+    def frame(measure_boost=False):
         until(BEGIN)
         packet = until(END)
         width, height = re.search(rb",s=(\d+),v=(\d+),", packet).groups()
         chunks = re.findall(rb"\x1b_G[^;\x1b]*;([^\x1b]+)\x1b\\", packet)
         rgb = zlib.decompress(base64.b64decode(b"".join(chunks), validate=True))
         assert len(rgb) == int(width) * int(height) * 3
+        if measure_boost:
+            # Compare the fill of the boost gauge, tolerating partial cells.
+            # Title animation or coasting alone would also change the CRC.
+            assert (int(width), int(height)) == (640, 384)
+            fill = bytes.fromhex("58ecd7")
+            return sum(rgb[(640*y+470)*3:(640*y+607)*3].count(fill)
+                       for y in range(326, 338))
         return int(width), int(height), zlib.crc32(rgb)
 
     def settled(keys):
@@ -91,8 +98,18 @@ def exercise(binary, directory, enhanced, delayed=False):
         send(b"\r")
         for _ in range(4):
             frame()
+        full = frame(measure_boost=True)
+        child.send_signal(signal.SIGINT)
+        send(b"\x03\033[99;5u")
         send(b"\033[119;1:1u\033[32;1:1u" if enhanced else b"w ")
         assert frame() != frame()
+        stop = time.monotonic() + .85
+        while time.monotonic() < stop:
+            frame()
+        remaining = frame(measure_boost=True)
+        assert full > 100 and (remaining < full*.85) == enhanced, (full, remaining)
+        if enhanced:
+            send(b"\033[32;1:3u\033[119;1:3u")
         paused = settled(esc)
         assert paused != title
         child.send_signal(signal.SIGINT)

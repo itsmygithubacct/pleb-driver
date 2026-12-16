@@ -1,4 +1,4 @@
-#include "draw.h"
+#include "type.h"
 
 /* Three-metre sections are indexed in world space so markings never swim. */
 static void strip(Slice a, Slice b, float left, float right, Color color)
@@ -17,7 +17,8 @@ static void ribbon(Slice a, Slice b, int side, float left, float y, float right,
 static void asphalt(Slice a, Slice b, int i)
 {
     float z = a.p.z;
-    bool dark = i & 1;
+    bool calm = opt(OPT_MOTION);
+    bool dark = (i & 1) && !calm;
     bool dash = (i % 4 + 4) % 4 == 0;
     bool contrast = opt(OPT_CONTRAST);
     Color road = fog(tint(V.pal.road, dark ? .978f : 1), z);
@@ -46,11 +47,50 @@ static void asphalt(Slice a, Slice b, int i)
         strip(a, b, x-.016f, x+.016f, dash ? lane : road);
         strip(a, b, s*.942f, s*.978f, lane);
         strip(a, b, s*.978f, s, gutter);
-        Color curb = fog((i & 2) ? V.pal.edge : V.pal.curb, z);
+        Color curb = fog((i & 2) && !calm ? V.pal.edge : V.pal.curb, z);
         ribbon(a,b,s,0,0,.43f,0,curb);
         ribbon(a,b,s,.43f,0,.51f,0,gutter);
         Color shoulder = mix(road, V.pal.sand, on_bridge(a.z) ? .15f : .48f);
         ribbon(a,b,s,.51f,0,1.78f,0,tint(shoulder, dark ? .966f : 1));
+    }
+}
+
+/* The headlight beam follows the steering. Project it onto the actual
+ * strip under each scanline, clipping at the shoulders on tight bends. */
+static void headlights(void)
+{
+    if (V.night <= 0 || G.car.lift > 1.4f) return;
+    float power = .24f*V.night*(1-G.car.lift/1.4f);
+    Slice a = sample_road(V.distance+41);
+    Pixel p = project(a.p);
+    for (int d=38; d>=2; d-=3) {
+        Slice b = sample_road(V.distance+d);
+        Pixel q = project(b.p);
+        int lo = (int)ceilf(p.y-.5f), hi = (int)ceilf(q.y-.5f);
+        if (lo < 0) lo = 0;
+        if (hi > V.h) hi = V.h;
+        for (int y=lo; y<hi; ++y) {
+            float t = (y+.5f-p.y)/(q.y-p.y);
+            float scale = p.scale + t*(q.scale-p.scale);
+            float road = p.x + t*(q.x-p.x);
+            float edge = (a.half + t*(b.half-a.half))*scale;
+            float z = d+3*(1-t);
+            float aim = G.car.x - V.lateral + G.car.yaw*z*.62f;
+            float x0 = V.cx + aim*scale;
+            float width = (1.5f + .16f*z)*scale;
+            int left = (int)fmaxf(0,fmaxf(road-edge,x0-width));
+            int right = (int)fminf(V.w,fminf(road+edge,x0+width));
+            float gain = power*clampf((41-z)/32,0,1)*clampf((z-2)/4,0,1);
+            for (int x=left; x<right; ++x) {
+                Color *pixel = &V.canvas.px[(size_t)y*V.w+x];
+                if ((*pixel & 0xff0000) >= 0x990000) continue;
+                float dx = (x-x0)/width;
+                float k = 1-dx*dx;
+                *pixel = 0xff000000 | mix(*pixel,0xffeab9,gain*k*k);
+            }
+        }
+        a = b;
+        p = q;
     }
 }
 
@@ -180,12 +220,18 @@ static void gate(double z)
         for (int j = 0; j < 5; ++j)
             panel3(offset(p,0,.3f+j*.99f,-.412f),.27f,.62f,accent);
     }
-    block(at(g,0,5.3f),2*w+.5f,1.34f,.78f,ink);
-    panel3(at(g,0,5.32f),2*w,.09f,accent);
-    for (int i = 0; i < 28; ++i) {
-        float dx = (i+.5f)/14.f - 1;
-        panel3(offset(at(g,dx*w,5.49f+(i%2)*.46f),0,0,-.4f),w/14,.46f,accent);
+    block(at(g,0,5.3f),2*w+.5f,1.62f,.78f,ink);
+    Point face = offset(g.p,0,5.3f,-.41f);
+    panel3(face,2*w+.5f,.095f,accent);
+    panel3(offset(face,0,1.525f,0),2*w+.5f,.095f,accent);
+    for (int s=-1; s<=1; s+=2) {
+        for (int i=0; i<(finish?8:4); ++i)
+            for (int j=0; j<3; ++j)
+                if ((i+j)%2==0)
+                    panel3(offset(face,s*(w-i*.43f),.16f+j*.43f,0),.43f,.43f,accent);
     }
+    const char *name = finish ? "Finish" : district_names[district_at(z)];
+    sign_text(offset(face,0,.315f,0),1.f,name,ink,fog(0xfff9e9,g.p.z));
     ribbon(sample_road(z-.42),g,1,-g.half*2,.016f,0,.016f,accent);
 }
 
@@ -201,6 +247,7 @@ void draw_track(void)
         }
         a = b;
     }
+    headlights();
     Ramp r = road_ramp(V.distance-V.back-RAMP_BACK);
     if (r.z - V.distance < 260) ramp(r.z,r.lane);
     double gateZ = (floor((V.distance - V.back)/LEG_METERS)+1) * LEG_METERS;

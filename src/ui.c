@@ -96,8 +96,8 @@ static void footer(void)
     if (G.menu.page != GUIDE)
         x = keycap(x,y,"Enter",home && G.menu.row<MODES ? "Drive" : "Select");
     if (!home) keycap(x,y,"Esc",G.menu.page == PAUSE ? "Resume" : "Back");
-    else if (G.readOnly) text(971,y+5,14,"Session only",GOLD,RIGHT);
-    else keycap(817,y,"M",opt(OPT_MUTE) ? "Unmute" : "Mute");
+    else if (G.readOnly) text((V.w-ox)/u-29,y+5,14,"Session only",GOLD,RIGHT);
+    else keycap((V.w-ox)/u-183,y,"M",opt(OPT_MUTE) ? "Unmute" : "Mute");
 }
 
 static void main_menu(void)
@@ -128,8 +128,9 @@ static void main_menu(void)
             if (r->time) snprintf(best,sizeof best,"Best  %s",time);
             else snprintf(best,sizeof best,"Best  %.2f km",r->meters/1000.f);
             float w = text_width(best,14)+46;
-            slash(984-w,23,w,36,9,DEEP,.91f);
-            text(962,34,14,best,GOLD,RIGHT|BOLD);
+            float right = (V.w-ox)/u-16;
+            slash(right-w,23,w,36,9,DEEP,.91f);
+            text(right-22,34,14,best,GOLD,RIGHT|BOLD);
         }
     } else {
         static const char *const desc[] = {
@@ -371,11 +372,11 @@ static void hud_box(float x, float y, float w, float h)
     slash(x,y,w,h,13,DEEP,opt(OPT_CONTRAST)?1:.86f);
 }
 
-static void route(void)
+static void route(float spread)
 {
     char buf[80];
     const char *name = district_names[district_at(G.distance)];
-    float x = 20;
+    float x = 20-spread;
     hud_box(x,18,299,75);
     if (G.mode == TOUR)
         snprintf(buf,sizeof buf,"%02d / 04   %s",G.leg+1,name);
@@ -399,22 +400,23 @@ static void route(void)
         format_time(G.ticks,buf,sizeof buf);
         text(500,54,21,buf,GOLD,CENTER|BOLD);
     }
-    hud_box(750,18,230,75);
-    text(783,32,14,"Score",MUTED,BOLD);
+    x = 750+spread;
+    hud_box(x,18,230,75);
+    text(x+33,32,14,"Score",MUTED,BOLD);
     snprintf(buf,sizeof buf,"%06d",G.score);
-    text(951,55,22,buf,PAPER,RIGHT|BOLD|ITALIC);
+    text(x+201,55,22,buf,PAPER,RIGHT|BOLD|ITALIC);
     if (G.chain >= 2) {
         snprintf(buf,sizeof buf,"X %d",G.chain<5?G.chain:5);
-        text(951,31,13,buf,GOLD,RIGHT|BOLD);
-        plate(770,84,G.chainTicks*.59f,3,GOLD,1);
+        text(x+201,31,13,buf,GOLD,RIGHT|BOLD);
+        plate(x+20,84,G.chainTicks*.59f,3,GOLD,1);
     }
 }
 
-static void speedometer(float y, float size)
+static void speedometer(float y, float size, float spread)
 {
     int speed = (int)roundf(G.car.speed * (opt(OPT_UNITS) ? 2.236936f : 3.6f));
     char buf[32];
-    float x = 18;
+    float x = 18-spread;
     y -= 92*size;
     hud_box(x,y,242*size,92*size);
     snprintf(buf,sizeof buf,"%d",speed);
@@ -439,9 +441,9 @@ static void meter(float x, float y, float size, const char *name, float amount, 
     }
 }
 
-static void meters(float bottom, float size)
+static void meters(float bottom, float size, float spread)
 {
-    float x = 982 - 266*size, y = bottom - 103*size;
+    float x = 982 + spread - 266*size, y = bottom - 103*size;
     hud_box(x,y,266*size,103*size);
     meter(x+31*size,y+17*size,size,"Boost",G.car.boost,ICE);
     meter(x+24*size,y+59*size,size,"Hull",G.car.health,G.car.health<=30?CORAL:GOLD);
@@ -454,7 +456,7 @@ static void toast(float x, float y, float h, const char *message, Color c)
     text(x,y+12,h,message,c,CENTER|BOLD);
 }
 
-static void guidance(void)
+static void guidance(float spread)
 {
     char buf[64];
     const Car *c = &G.car;
@@ -483,21 +485,21 @@ static void guidance(void)
     }
     if (hint) toast(500,105,16,hint,c1);
     if (!opt(OPT_HINTS)) return;
-    if (G.distance < 240) toast(865,105,14,"Esc   Menu",PAPER);
+    if (G.distance < 240) toast(865+spread,105,14,"Esc   Menu",PAPER);
     if ((G.distance < 78 && !c->throttle) || (c->speed < 1.f && !c->throttle)) {
-        toast(157,105,15,"W / Up   Accelerate",PAPER);
+        toast(157-spread,105,15,"W / Up   Accelerate",PAPER);
     } else if (G.distance < 78 && !c->boosting) {
-        toast(133,105,15,"Space   Boost",ICE);
+        toast(133-spread,105,15,"Space   Boost",ICE);
     } else if (!c->airborne) {
         Ramp r = road_ramp(G.distance);
         if (r.z - G.distance < 132) {
             static const char *const lanes[] = {"< Left", "Centre", "Right >"};
             snprintf(buf,sizeof buf,"Jump   %s", lanes[r.lane+1]);
-            toast(132,105,15,buf,GOLD);
+            toast(132-spread,105,15,buf,GOLD);
         } else {
             float bend = road_at(G.distance+G.car.speed*1.22f).bend;
             if (fabsf(bend) > .004f && G.car.speed > 41)
-                toast(111,105,15,bend > 0 ? "Bend  >>" : "<<  Bend",GOLD);
+                toast(111-spread,105,15,bend > 0 ? "Bend  >>" : "<<  Bend",GOLD);
         }
     }
 }
@@ -505,12 +507,15 @@ static void guidance(void)
 static void hud(void)
 {
     oy = fminf(oy,10*u);
-    route();
+    /* Give the outer lanes room on wide screens. Keep the gauges in
+     * peripheral view even in a very wide, short pane. */
+    float spread = clampf(ox/u-55,0,155);
+    route(spread);
     float bottom = (V.h-2*oy)/u - 21;
     float size = opt(OPT_HUD) ? 1.27f : 1;
-    speedometer(bottom,size);
-    meters(bottom,size);
-    guidance();
+    speedometer(bottom,size,spread);
+    meters(bottom,size,spread);
+    guidance(spread);
 }
 
 /* Small split panes retain a legible, cancel-first way out. Never let a

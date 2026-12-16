@@ -57,14 +57,32 @@ static void set_light(void)
     V.sunY = V.cy - V.h * (V.showroom ? .157f : .117f + V.night * .045f);
 }
 
+static float sun_radius(void)
+{
+    return V.h * (V.showroom ? .124f : .058f - V.night * .023f);
+}
+
+/* Composite the halo once per scanline while the gradient is still flat.
+ * This avoids five full translucent ellipses over the same pixels. */
+static void glow(Color *row, int y, Color base)
+{
+    float r = sun_radius(), dy = y+.5f-V.sunY;
+    if (fabsf(dy) > r*2.8f) return;
+    for (int i=8; i>=1; --i) {
+        float s = r*(1+i*.225f);
+        if (s <= fabsf(dy)) break;
+        float half = sqrtf(s*s-dy*dy);
+        int l = (int)roundf(V.sunX-half), h = (int)roundf(V.sunX+half);
+        if (l < 0) l = 0;
+        if (h > V.w) h = V.w;
+        base = mix(base,V.pal.sun,.015f + .0036f*(8-i));
+        for (int x=l; x<h; ++x) row[x] = base | 0xff000000;
+    }
+}
+
 static void disc(void)
 {
-    float x = V.sunX, y = V.sunY;
-    float r = V.h * (V.showroom ? .124f : .058f - V.night * .023f);
-    for (int i = 5; i >= 1; --i) {
-        float s = r * (1 + i * .36f);
-        oval(x, y, s, s, V.pal.sun, .022f + .008f * (5-i));
-    }
+    float x = V.sunX, y = V.sunY, r = sun_radius();
     for (int i = -(int)r; i <= (int)r; ++i) {
         float hw = sqrtf(fmaxf(0, r*r - i*i));
         float f = i/r;
@@ -138,36 +156,47 @@ static float crest(float t, int layer)
            .14f * noise(t * 10, layer + 37) + .04f * noise(t * 31, layer + 49);
 }
 
+/* The nearest silhouette hides everything behind it. Work front to back
+ * within each column, blending the mist over the visible face only. */
 static void mountains(void)
 {
-    int bottom = (int)(V.cy + V.h * .18f);
-    for (int i = 0; i < 3; ++i) {
-        float step = (3.2f + i * .75f) / V.h;
-        float start = (float)fmod(V.distance * .00036 * (i+1), 1024) + V.heading * 3;
-        float height = V.h * (.26f - .057f * i) * (1 + .3f * V.snow);
-        Color face = mix(V.pal.horizon, V.pal.ridge, .36f + .24f * i);
-        Color side = mix(face, V.pal.ridge, .54f);
-        face = mix(face, V.pal.haze, V.night * .36f);
-
-        for (int x = 0; x < V.w; ++x) {
-            float t = start + step * x;
-            float ridgeline = crest(t, i);
-            float top = V.cy + V.h * (.008f + .012f * i) - height * ridgeline;
-            int topY = (int)top;
-            if (topY < 0) topY = 0;
-            /* A second, offset ridge cuts sloping facets into the first.
-             * Cross-fade into the distant water colour well below the peaks. */
-            float other = crest(t-.075f,i);
-            int shadeY = topY + (int)(height * fmaxf(0,(ridgeline-other)*1.48f - .018f));
-            int snowY = V.snow > 0 && i < 2 ?
-                (int)(V.cy - height*(1 - .47f*V.snow + .11f*noise(t*17, i))) : 0;
-            for (int y = topY; y < bottom; ++y) {
-                Color c = y < shadeY ? side : face;
-                if (y < snowY) c = mix(c,0xffede5,V.snow*(y < shadeY ? .44f : .77f));
-                float mist = (y-V.cy+V.h*.04f) / (V.h*.085f);
-                if (mist > 0) c = mix(c,V.pal.haze,mist);
-                V.canvas.px[(size_t)y * V.w + x] = 0xff000000 | c;
+    struct Ridge {
+        float step, start, height;
+        Color face, side, cap, edge;
+    } layers[3];
+    for (int i=0; i<3; ++i) {
+        struct Ridge *r = &layers[i];
+        r->step = (3.2f + i*.75f) / V.h;
+        r->start = (float)fmod(V.distance*.00036*(i+1),1024) + V.heading*3;
+        r->height = V.h * (.26f-.057f*i) * (1+.3f*V.snow);
+        Color face = mix(V.pal.horizon,V.pal.ridge,.36f+.24f*i);
+        r->side = mix(face,V.pal.ridge,.54f);
+        r->face = mix(face,V.pal.haze,V.night*.36f);
+        r->cap = mix(r->face,0xffede5,.77f*V.snow);
+        r->edge = mix(r->side,0xffede5,.44f*V.snow);
+    }
+    float mist = V.cy-V.h*.04f;
+    float depth = V.h*.085f;
+    for (int x=0; x<V.w; ++x) {
+        int bottom = (int)ceilf(mist+depth);
+        for (int i=2; i>=0; --i) {
+            const struct Ridge *r = &layers[i];
+            float t = r->start + r->step*x;
+            float peak = crest(t,i);
+            int top = (int)(V.cy + V.h*(.008f+.012f*i) - r->height*peak);
+            if (top < 0) top = 0;
+            if (top >= bottom) continue;
+            float facet = fmaxf(0,(peak-crest(t-.075f,i))*1.48f-.018f);
+            int shade = top+(int)(r->height*facet);
+            int snow = V.snow>0 && i<2 ?
+                (int)(V.cy - r->height*(1-.47f*V.snow+.11f*noise(t*17,i))) : 0;
+            for (int y=top; y<bottom; ++y) {
+                Color c = y < shade ? (y < snow ? r->edge : r->side) :
+                                      (y < snow ? r->cap : r->face);
+                if (y > mist) c = mix(c,V.pal.haze,(y-mist)/depth);
+                V.canvas.px[(size_t)y*V.w+x] = c | 0xff000000;
             }
+            bottom = top;
         }
     }
 }
@@ -181,6 +210,7 @@ void sky(void)
                       t < 1 ? mix(V.pal.mid, V.pal.horizon, (t-.55f)/.45f) : V.pal.haze;
         uint32_t *row = V.canvas.px + (size_t)y * V.w;
         for (int x = 0; x < V.w; ++x) row[x] = color | 0xff000000;
+        glow(row,y,color);
     }
     if (V.night > 0) {
         for (unsigned j = 0; j < 95; ++j) {

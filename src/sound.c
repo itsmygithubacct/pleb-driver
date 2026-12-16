@@ -24,7 +24,8 @@ static pcmmix_bank sound_bank;
 static pcmmix mixer;
 static bool mixer_started, realtime;
 static bool enabled;
-static int loop_handles[4];
+static int loop_handles[PD_SOUND_BOOST], one_shots[PD_SOUND_COUNT];
+static float gains[PD_SOUND_BOOST];
 static float rpm;
 static int gear;
 
@@ -72,6 +73,8 @@ void pd_sound_shutdown(void)
     mixer_started = false;
     realtime = false;
     memset(loop_handles,0,sizeof loop_handles);
+    memset(one_shots,0,sizeof one_shots);
+    memset(gains,0,sizeof gains);
     pcmmix_bank_clear(&sound_bank);
     rpm = 0;
     gear = 0;
@@ -82,16 +85,33 @@ bool pd_sound_unavailable(void)
     return realtime && (!mixer_started || !pcmmix_is_running(&mixer));
 }
 
+static void stop_foley(void)
+{
+    for (int i=PD_SOUND_BOOST; i<PD_SOUND_COUNT; ++i) {
+        if (one_shots[i] > 0) pcmmix_voice_stop(&mixer,one_shots[i]);
+        one_shots[i] = 0;
+    }
+}
+
 void pd_sound_play(Sound id, float volume, float pitch)
 {
     if (!mixer_started || id < 0 || id >= SFX_COUNT || !opt(OPT_EFFECTS) ||
         opt(OPT_MUTE) || !G.focused) return;
-    pcmmix_bank_play(&mixer,&sound_bank,id,volume*opt(OPT_EFFECTS)/8.f,pitch);
+    if (id == SFX_GO) stop_foley();
+    /* Rapid taps can restart thrust, but never stack the same long sample. */
+    bool foley = id >= PD_SOUND_BOOST && id < PD_SOUND_COUNT;
+    if (foley && one_shots[id] > 0 && pcmmix_voice_active(&mixer,one_shots[id]))
+        return;
+    int voice = pcmmix_bank_play(&mixer,&sound_bank,id,volume*opt(OPT_EFFECTS)/8.f,pitch);
+    if (foley) one_shots[id] = voice;
 }
 
 static void layer(Sound id, float volume, float pitch)
 {
     int *handle = &loop_handles[id];
+    float *gain = &gains[id];
+    *gain += (volume-*gain)*.42f;
+    volume = *gain < .0005f ? 0 : *gain;
     if (*handle>0 && pcmmix_voice_set(&mixer,*handle,volume,pitch)) return;
     if (volume>0) *handle = pcmmix_bank_loop(&mixer,&sound_bank,id,volume,pitch);
 }
@@ -103,9 +123,12 @@ void pd_sound_update(void)
     if (live != enabled) {
         pcmmix_set_enabled(&mixer,live);
         enabled = live;
+        if (!live) memset(gains,0,sizeof gains);
     }
     if (!enabled) return;
     bool driving = running();
+    if (G.phase == IDLE || (G.phase == DRIVING && !driving) || !opt(OPT_EFFECTS))
+        stop_foley();
     float motor = driving ? opt(OPT_ENGINE)/8.f : 0;
     float fx = driving ? opt(OPT_EFFECTS)/8.f : 0;
     const Car *c = &G.car;
@@ -129,6 +152,31 @@ void pd_sound_update(void)
     bool audition = G.menu.page == SETTINGS && menu_setting(G.menu.row) == OPT_MUSIC;
     bool quiet = G.phase == DRIVING && !driving && !audition;
     tune_volume(quiet ? 0u : (unsigned)opt(OPT_MUSIC),driving);
+}
+
+static bool check_levels(void)
+{
+    /* Check each volume control after unmuting. Leave half a second
+     * for the gain envelopes, then measure another half second. */
+    static const int buses[] = {OPT_ENGINE, OPT_EFFECTS, OPT_MUSIC};
+    G.profile.option[OPT_EFFECTS] = 0;
+    game_start(TOUR,TOUR_SEED);
+    G.held.accel = true;
+    for (int solo=0; solo<=ARRAY_COUNT(buses); ++solo) {
+        for (int i=0; i<ARRAY_COUNT(buses); ++i)
+            G.profile.option[buses[i]] = i==solo ? 8 : 0;
+        int peak = 0;
+        for (int j=0; j<TICK_HZ; ++j) {
+            int16_t pcm[735];
+            game_tick();
+            pcmmix_mix_block(&mixer,pcm,ARRAY_COUNT(pcm));
+            if (j<TICK_HZ/2) continue;
+            for (int k=0; k<ARRAY_COUNT(pcm); ++k)
+                if (abs(pcm[k])>peak) peak=abs(pcm[k]);
+        }
+        if (solo < ARRAY_COUNT(buses) ? peak < 100 : peak != 0) return false;
+    }
+    return true;
 }
 
 bool pd_sound_check(void)
@@ -166,8 +214,9 @@ bool pd_sound_check(void)
     game_tick();
     pcmmix_mix_block(&mixer,pcm,ARRAY_COUNT(pcm));
     for (int i=0; i<ARRAY_COUNT(pcm); ++i) if (pcm[i] != 0) ok = false;
-    ok = ok && count==SFX_COUNT && peak>100 && peak<32767;
-    printf("%s: mixer %d/%d active cues, 16 s drive peak %d, mute checked\n",
+    game_key('m');
+    ok = ok && count==SFX_COUNT && peak>100 && peak<32767 && check_levels();
+    printf("%s: mixer %d/%d active cues, 16 s drive peak %d, mute and levels checked\n",
            ok?"PASS":"FAIL",count,SFX_COUNT,peak);
     pd_sound_shutdown();
     return ok;

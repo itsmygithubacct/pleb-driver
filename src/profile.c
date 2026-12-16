@@ -89,6 +89,8 @@ void profile_open(void)
     opts.max_payload = CAPACITY;
     opts.base_directory = getenv("PLEB_DRIVER_PROFILE");
     G.readOnly = true;
+    /* An explicit but empty override must not select the regular store. */
+    if (opts.base_directory && opts.base_directory[0] != '/') return;
     if (kilixstate_store_init(&store, &opts) != KILIXSTATE_OK) return;
     opened = true;
     bool locked = flock(store.directory_fd, LOCK_EX | LOCK_NB) == 0;

@@ -103,7 +103,9 @@ void tune_generate(float *dst, size_t frames, void *user)
         {3,0,4,0,3,0,2,0,1,0,0,0,0,0,0,0}
     };
     unsigned controls = atomic_load_explicit(&request,memory_order_relaxed);
-    float target = (controls&15u)*.031f;
+    /* Bring the lighter menu arrangement forward without raising the
+     * race mix over the engine and the warning chimes. */
+    float target = (controls&15u)*((controls&16u) ? .031f : .045f);
     if (!target && song.gain < .0001f) return;
     for (size_t i = 0; i < frames; ++i) {
         int sample = (int)(song.frame % STEP);

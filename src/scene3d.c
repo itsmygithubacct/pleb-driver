@@ -150,6 +150,30 @@ void panel3(Point p, float w, float h, Color c)
         span(y, q.x - hw, q.x + hw, 1 / p.z, 0, c | 0xff000000);
 }
 
+/* Small pools of light, clipped against nearer geometry. They add light
+ * to the surface without changing its depth. */
+void lamp_glow(Point p, float radius, Color light, float strength)
+{
+    if (V.night <= 0 || p.z < 2 || p.z > 120) return;
+    Pixel q = project(p);
+    float r = q.scale * radius;
+    int left = (int)fmaxf(q.x-r,0), right = (int)fminf(q.x+r+1,V.w);
+    int top = (int)fmaxf(q.y-r,0), bottom = (int)fminf(q.y+r+1,V.h);
+    if (right <= left || bottom <= top) return;
+    float gain = strength*V.night*clampf((120-p.z)/70,0,1);
+    float inv = 1/(r*r), z = 1/(p.z-.18f);
+    for (int y=top; y<bottom; ++y) {
+        float dy = y+.5f-q.y;
+        for (int x=left; x<right; ++x) {
+            size_t i = (size_t)y*V.w+x;
+            float dx = x+.5f-q.x;
+            float k = 1-(dx*dx+dy*dy)*inv;
+            if (k <= 0 || V.depth[i] > z) continue;
+            V.canvas.px[i] = 0xff000000 | mix(V.canvas.px[i],light,k*k*gain);
+        }
+    }
+}
+
 void beam(Point a, Point b, float radius, Color col)
 {
     float x = b.x - a.x, y = b.y - a.y;

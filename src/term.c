@@ -13,6 +13,10 @@ static volatile sig_atomic_t active;
 static kittyfb_stats totals;
 static const char *transport;
 static bool key_events;
+static int retry_tick;
+static unsigned slowdowns;
+static kittyfb_stats last_sample;
+static bool sampling;
 
 bool term_init(int *w, int *h)
 {
@@ -35,12 +39,42 @@ bool term_init(int *w, int *h)
 
 bool term_resize(int *w, int *h)
 {
-    return kittyts_check_resize(&terminal, w, h);
+    if (!kittyts_check_resize(&terminal, w, h)) return false;
+    sampling = false;
+    retry_tick = 0;
+    return true;
 }
 
 bool term_present(const uint8_t *rgba, int w, int h)
 {
     return kittyts_present(&terminal, rgba, w, h);
+}
+
+/* Keep the controls at 60 Hz even when the transport is saturated.
+ * At the higher limit, a third or more lost frames over a full sample
+ * costs more than a steady 30 fps. Probe again after six seconds. */
+bool term_fast_frames(void)
+{
+    if (!running() || !opt(OPT_FPS)) {
+        sampling = false;
+        retry_tick = 0;
+        return false;
+    }
+    if (G.ticks < retry_tick) return false;
+    kittyfb_stats now;
+    kittyts_get_stats(&terminal, &now);
+    uint64_t frames = now.frames_presented - last_sample.frames_presented;
+    if (!sampling || frames >= 30) {
+        bool slow = sampling && (now.frames_dropped-last_sample.frames_dropped)*3 >= frames;
+        last_sample = now;
+        sampling = !slow;
+        if (slow) {
+            ++slowdowns;
+            retry_tick = G.ticks + 6*TICK_HZ;
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Track individual sources: releasing Up must not cancel a held W. A
@@ -159,4 +193,5 @@ void term_report(double seconds)
             seconds > 0 ? totals.frames_encoded / seconds : 0,
             (unsigned long long)totals.frames_dropped,
             (unsigned long long)totals.encode_failures);
+    if (slowdowns) fprintf(stderr,"Temporary switches to 30 fps: %u.\n",slowdowns);
 }

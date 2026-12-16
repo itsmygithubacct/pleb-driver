@@ -187,6 +187,8 @@ static void lamp(Point p, int side, float h)
     beam(top,tip,.085f,c);
     panel3(offset(tip,0,-.1f,0),1.06f,.24f,0xffbd78);
     panel3(offset(tip,0,-.034f,-.01f),.8f,.16f,0xfff8dc);
+    lamp_glow(tip,1.53f,0xff9e4c,.22f);
+    lamp_glow(tip,.66f,0xffdf85,.32f);
 }
 
 static void bridge_pier(Slice g)

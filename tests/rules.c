@@ -1,7 +1,7 @@
 /* Regression tests use only the public controls and fixed-step simulation
  * except where explicitly setting up a collision, ramp or checkpoint. */
 #include "pleb_driver.h"
-#include "road.h"
+#include "draw.h"
 #include "kilix_state.h"
 
 #include <math.h>
@@ -109,6 +109,37 @@ static void test_driving(void)
     puts("PASS pedals, steering, boost, shoulder recovery and jump envelope");
 }
 
+static void test_camera(void)
+{
+    /* The second launch in Palm Bay crests a hill at full boost.
+     * Check the road itself, as it drops below the horizon here. */
+    start();
+    CHECK(render_init(640,400));
+    while (G.distance < 1120 && running()) {
+        game_autopilot();
+        game_tick();
+    }
+    CHECK(G.car.airborne);
+    while (G.car.vy > 0 && running()) {
+        game_autopilot();
+        game_tick();
+    }
+    CHECK(G.car.lift > 3.8f);
+    for (int view=0; view<2; ++view) {
+        for (int calm=0; calm<2; ++calm) {
+            G.profile.option[OPT_VIEW] = view;
+            G.profile.option[OPT_MOTION] = calm;
+            render_frame();
+            CHECK(render_fb());
+            Pixel roof = project(at(sample_road(G.distance),G.car.x,G.car.lift+1.44f));
+            Pixel lane = project(sample_road(G.distance+45).p);
+            CHECK(roof.y > lane.y + .01f*V.h && roof.y < .65f*V.h);
+        }
+    }
+    render_shutdown();
+    puts("PASS landing visibility at full boost, both views and reduced motion");
+}
+
 static void test_traffic(void)
 {
     start();
@@ -125,6 +156,16 @@ static void test_traffic(void)
     float health=G.car.health;
     tick(60);
     CHECK(health<100 && G.car.health==health && G.passes==0);
+    CHECK(!G.traffic[0].active || !G.traffic[0].hit);
+    for (int v=COUPE; v<=TRUCK; ++v) {
+        start();
+        G.car.speed=54;
+        G.car.airborne=true;
+        G.car.lift=1.8f;
+        G.traffic[0]=(Traffic){.active=true,.type=(Vehicle)v,.z=1,.speed=18,.cruise=18};
+        game_tick();
+        CHECK(G.traffic[0].hit == (v!=COUPE));
+    }
     start();
     G.car.speed=55;
     G.car.boost=20;
@@ -232,14 +273,92 @@ static void test_tour(void)
     }
 }
 
+static void test_menus(void)
+{
+    game_init(800,500,42);
+    game_key(KEY_ESC);
+    CHECK(G.menu.page==HOME && !G.quit);
+    game_key('s');
+    game_key(KEY_ENTER);
+    CHECK(running() && G.mode==ENDLESS);
+    uint32_t seed=G.seed;
+    Traffic opening[MAX_TRAFFIC];
+    memcpy(opening,G.traffic,sizeof opening);
+    tick(90);
+    game_key('p');
+    game_key('s');
+    game_key(KEY_ENTER);
+    CHECK(G.menu.page==CONFIRM && G.menu.action==RESTART && !G.menu.row);
+    game_key(KEY_ENTER);
+    CHECK(G.menu.page==PAUSE && G.ticks==90);
+    game_key(KEY_ENTER); game_key('d'); game_key(KEY_ENTER);
+    CHECK(running() && !G.ticks && G.seed==seed);
+    CHECK(!memcmp(opening,G.traffic,sizeof opening));
+    CHECK(G.profile.records[ENDLESS][SPORT].meters>0);
+    game_key(KEY_ESC);
+    game_key('s'); game_key('s'); game_key(KEY_ENTER);
+    CHECK(G.menu.page==GUIDE);
+    game_key(KEY_ESC); game_key('s'); game_key(KEY_ENTER);
+    CHECK(G.menu.page==SETTINGS && !G.menu.tab);
+    game_key(KEY_DOWN); game_key(KEY_RIGHT);
+    CHECK(opt(OPT_THROTTLE));
+    game_key(KEY_TAB); game_key(KEY_DOWN); game_key(KEY_ENTER);
+    CHECK(opt(OPT_HUD));
+    game_key(KEY_TAB); game_key('s'); game_key('s');
+    for (int i=0; i<12; ++i) game_key('a');
+    CHECK(!opt(OPT_ENGINE));
+    for (int i=0; i<12; ++i) game_key('d');
+    CHECK(opt(OPT_ENGINE)==10);
+    game_key(KEY_ESC);
+    CHECK(G.menu.page==PAUSE && G.menu.row==3 && !G.ticks);
+    game_key(KEY_ESC);
+    tick(12);
+    CHECK(running() && G.car.throttle);
+    game_resize(240,160);
+    game_key(KEY_ESC); game_key(KEY_ENTER);
+    tick(120);
+    CHECK(!game_fits() && G.menu.page==PAUSE && G.ticks==12);
+    game_resize(800,500);
+    CHECK(game_fits() && G.menu.page==PAUSE);
+    game_key('w'); game_key('w'); game_key(KEY_ENTER);
+    CHECK(G.menu.page==CONFIRM && G.menu.action==ABANDON);
+    game_key('d'); game_key(KEY_ENTER);
+    CHECK(G.menu.page==HOME && G.menu.row==ENDLESS);
+    game_key(KEY_ENTER);
+    CHECK(G.seed!=seed && opt(OPT_THROTTLE));
+    game_home();
+    game_key('s'); game_key(KEY_ENTER);
+    CHECK(G.menu.page==GARAGE && G.menu.row==0);
+    game_key('s'); game_key(KEY_ENTER);
+    CHECK(G.profile.paint==1);
+    game_key('s'); game_key(KEY_ENTER);
+    CHECK(G.profile.paint==1 && !paint_open(2));
+    game_key(KEY_TAB);
+    CHECK(G.menu.tab==1 && menu_count()==1);
+    game_key(KEY_ESC); game_key(KEY_ESC);
+    CHECK(G.menu.page==HOME && G.menu.row==2 && !G.quit);
+    puts("PASS restart, route seed, guide, settings, resize, abandon, paints and records");
+}
+
 static void test_profile(void)
 {
-    /* mkdtemp is relative to a test working directory, never a user profile. */
+    /* Even a broken or ignored override must land in the test directory. */
     char path[4096];
     CHECK(getcwd(path,sizeof path));
     CHECK(strlen(path)+24<sizeof path);
     strcat(path,"/test-drive-XXXXXX");
     CHECK(mkdtemp(path));
+    CHECK(setenv("XDG_DATA_HOME",path,1)==0);
+    start();
+    CHECK(setenv("PLEB_DRIVER_PROFILE","",1)==0);
+    profile_open();
+    CHECK(G.readOnly);
+    profile_close();
+    CHECK(setenv("PLEB_DRIVER_PROFILE","relative",1)==0);
+    profile_open();
+    CHECK(G.readOnly);
+    profile_close();
+
     CHECK(setenv("PLEB_DRIVER_PROFILE",path,1)==0);
     char file[4300], dir[4200];
     snprintf(dir,sizeof dir,"%s/pleb-driver-tour",path);
@@ -311,9 +430,11 @@ int main(void)
 {
     test_road();
     test_driving();
+    test_camera();
     test_traffic();
     test_progress();
     test_tour();
+    test_menus();
     test_profile();
     return 0;
 }

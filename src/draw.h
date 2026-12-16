@@ -99,6 +99,7 @@ bool visible(Point p, float radius, float height);
 void triangle(Point a, Point b, Point c, Color col);
 void quad(Point a, Point b, Point c, Point d, Color col);
 void panel3(Point p, float w, float h, Color col);
+void lamp_glow(Point p, float radius, Color light, float strength);
 void beam(Point a, Point b, float radius, Color col);
 void block(Point p, float width, float height, float length, Color color);
 

@@ -107,15 +107,12 @@ static bool snapshot(const char *name)
     return ok;
 }
 
-int render_test(unsigned seed, unsigned w, unsigned h)
+static int capture_run(unsigned seed)
 {
-    game_init((int)w,(int)h,seed);
-    REQUIRE(render_init((int)w,(int)h));
     if (!game_fits()) {
         REQUIRE(snapshot("resize"));
         game_key('q');
         REQUIRE(snapshot("quit"));
-        render_shutdown();
         return 0;
     }
     REQUIRE(snapshot("title"));
@@ -135,8 +132,14 @@ int render_test(unsigned seed, unsigned w, unsigned h)
     REQUIRE(snapshot("start"));
     bool jump = false, boost = false;
     for (int i=0; i<10000 && running(); ++i) {
+        static const char *const gates[DISTRICTS] = {
+            "gate_canyon", "gate_ridge", "gate_port", "finish_line"
+        };
+        int leg = G.leg;
+        double before = G.distance, approach = (leg+1)*LEG_METERS-21;
         game_autopilot();
         game_tick();
+        if (before<approach && G.distance>=approach) REQUIRE(snapshot(gates[leg]));
         if (i == 286) REQUIRE(snapshot("driving"));
         if (G.car.lift>2.1f && !jump) { REQUIRE(snapshot("jump")); jump=true; }
         if (G.distance>1300 && G.car.boosting && !boost) {
@@ -168,8 +171,16 @@ int render_test(unsigned seed, unsigned w, unsigned h)
     REQUIRE(snapshot("crashed"));
     for (int i=0; i<60; ++i) game_tick();
     REQUIRE(snapshot("gameover"));
-    render_shutdown();
     return 0;
+}
+
+int render_test(unsigned seed, unsigned w, unsigned h)
+{
+    game_init((int)w,(int)h,seed);
+    REQUIRE(render_init((int)w,(int)h));
+    int result = capture_run(seed);
+    render_shutdown();
+    return result;
 }
 
 static double seconds(void)
@@ -185,11 +196,8 @@ static int compare_time(const void *a, const void *b)
     return (va>vb)-(va<vb);
 }
 
-int benchmark(unsigned w, unsigned h, unsigned frames)
+static int measure(unsigned frames, double *ms)
 {
-    game_init((int)w,(int)h,TOUR_SEED);
-    REQUIRE(render_init((int)w,(int)h));
-    double *ms = malloc(frames*sizeof *ms);
     REQUIRE(ms!=NULL);
     double sum=0;
     game_start(TOUR,TOUR_SEED);
@@ -206,10 +214,19 @@ int benchmark(unsigned w, unsigned h, unsigned frames)
         sum += ms[i];
     }
     qsort(ms,frames,sizeof *ms,compare_time);
-    printf("Render + RGBA %ux%u, %u frames: mean %.2f ms, median %.2f ms, "
-           "95th %.2f ms, max %.2f ms\n",w,h,frames,sum/frames,ms[frames/2],
+    printf("Render + RGBA %dx%d, %u frames: mean %.2f ms, median %.2f ms, "
+           "95th %.2f ms, max %.2f ms\n",G.W,G.H,frames,sum/frames,ms[frames/2],
            ms[frames*95/100],ms[frames-1]);
+    return 0;
+}
+
+int benchmark(unsigned w, unsigned h, unsigned frames)
+{
+    game_init((int)w,(int)h,TOUR_SEED);
+    REQUIRE(render_init((int)w,(int)h));
+    double *ms = malloc(frames*sizeof *ms);
+    int result = measure(frames,ms);
     free(ms);
     render_shutdown();
-    return 0;
+    return result;
 }

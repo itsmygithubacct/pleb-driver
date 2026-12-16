@@ -52,7 +52,7 @@ static void camera(void)
         V.back = 6.45f + dolly;
         V.eye = 1.64f + .1f * sinf(V.time * .31f);
         V.lateral = 0;
-        V.focal = fminf(.72f * w, 1.12f * h);
+        V.focal = fminf((.67f + .05f*clampf((w/h-.8f)/.7f,0,1)) * w, 1.12f * h);
         float unit = fminf(w/1000, h/620);
         float panel = 418*unit + fminf((w-1000*unit)*.5f,110*unit);
         V.cx = (w+panel)*.5f;
@@ -65,12 +65,20 @@ static void camera(void)
     float shake = reduced ? 0 : G.shake;
     float load = reduced ? 0 : clampf((G.car.speed - 55) / 21.f, 0, 1);
     float peek = road_at(G.distance + 27).heading - V.origin.heading;
-    V.back = (high ? 12.3f : 9.65f) + .38f * load;
+    /* Rise up the ramp before takeoff. Leave enough of the road visible
+     * over the roof to choose a landing lane even at full boost. */
+    float lift = G.car.airborne ? G.car.lift : ramp_lift(G.distance,G.car.x);
+    float pullback = reduced ? 0 : lift*(high ? .21f : .38f);
+    V.back = (high ? 12.3f : 9.65f) + .38f * load + pullback;
     V.focal = fminf(w * .85f, h * (high ? .99f : 1.04f)) * (1 - load * .038f);
-    V.eye = (high ? 4.74f : 3.39f) + G.car.lift * .43f;
+    V.eye = (high ? 4.74f : 3.39f) + lift*(high ? .75f : .95f);
     V.lateral = G.car.x * (high ? .71f : .79f);
     V.cx = w * .5f - V.focal * peek * .27f + h * .012f * shake * sinf(G.ticks * 2.3f);
-    V.cy = h * (high ? .36f : .39f) + h * .008f * shake * cosf(G.ticks * 1.4f);
+    /* In a tall split pane the width limits the focal length. Keep the
+     * coupe near the lower third instead of filling the bottom with road. */
+    float extra = fmaxf(0, h - .85f*w/(high ? .99f : 1.04f));
+    V.cy = h * ((high ? .36f : .39f) - .034f*pullback) + .39f*extra +
+           h * .008f * shake * cosf(G.ticks * 1.4f);
 }
 
 void render_frame(void)

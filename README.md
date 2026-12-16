@@ -77,6 +77,8 @@ There is no countdown in Endless.
 camera, speed units, road hints, larger instruments, high contrast, reduced
 motion, a 30 or 60 fps limit and independent sound levels. Simulation runs
 at 60 Hz. Actual presentation speed depends on the terminal and display.
+If the terminal drops a third of a 30-frame sample at the higher limit,
+Driver falls back to 30 fps for six seconds, then tries 60 again.
 
 ## Local data and sound
 
@@ -84,7 +86,8 @@ Driver stores settings, paint selection and records in
 `$XDG_DATA_HOME/pleb-driver-tour/profile-v1.state` (normally under
 `~/.local/share`). The tour uses a separate store from older installations.
 For a separate profile, set `PLEB_DRIVER_PROFILE` to an absolute base
-directory. `--no-save` bypasses all profile loading and saving. **Session
+directory. An empty or relative override keeps changes in memory.
+`--no-save` bypasses all profile loading and saving. **Session
 only** means changes stay in memory. This also happens with an unavailable
 store, conflicting writer, damaged data or an unknown format.
 

@@ -255,12 +255,23 @@ static void shadow(float w, float l, Color color)
 /* Fewer panels at traffic scale, distinct silhouettes and reflectors. */
 static void traffic(const Traffic *t)
 {
-    Slice g = sample_road(G.distance+t->z);
+    /* Slide a struck vehicle onto the shoulder and let the chase camera
+     * pass it. This is cosmetic and ends before contact grace expires. */
+    float distance = t->z, spin = 0;
+    if (t->hit) {
+        if (opt(OPT_MOTION)) return;
+        float age = (t->hitTicks + G.endTicks)*TICK_DT;
+        spin = clampf(age*2.35f,0,1);
+        distance -= fmaxf(0,age-.12f)*20;
+    }
+    Slice g = sample_road(G.distance+distance);
     float x = traffic_x(t), w = vehicle_half_width(t->type), l = vehicle_half_length(t->type);
+    x += (G.sparkSide*(g.half+.18f) - x)*spin*(2-spin);
     Point p = at(g,x,ramp_lift(g.z,x));
-    if (!visible(p, w+1, 3.6f) || p.z < 2 || t->hit) return;
-    Color body = fog(t->color,p.z*.84f);
-    model(p,atanf(g.angle),g.slope,0,body);
+    if (!visible(p, w+1, 3.6f) || p.z < 2) return;
+    Color body = fog(mix(t->color,0x1f2151,V.night*.33f),p.z*.84f);
+    float turn = G.sparkSide*spin*(1-spin)*1.43f;
+    model(p,atanf(g.angle)+turn,g.slope,0,body);
     shadow(w*1.12f,l*1.07f,fog(0x282433,p.z));
     Color dark = fog(0x1d1a2d,p.z);
     Color glass = fog(mix(0x152139,V.pal.sky,.33f),p.z);
@@ -288,7 +299,7 @@ static void traffic(const Traffic *t)
     }
     if (t->type == TRUCK) {
         box(0,h,l-2.1f,w*1.9f,1.78f,2.08f,body);
-        box(0,h,-l+.01f,w*2,2.32f,4.98f,fog(0xdcdce5,p.z));
+        box(0,h,-l+.01f,w*2,2.32f,4.98f,fog(mix(0xdcdce5,0x535476,V.night),p.z));
         back(0,h+.17f,-l-.02f,w*1.89f,1.94f,body);
         back(0,h+.24f,-l-.024f,w*1.9f,.31f,light);
         back(0,h+.17f,-l-.03f,.06f,1.94f,bumper);
@@ -327,6 +338,8 @@ static void traffic(const Traffic *t)
             quad(pt(s*w*.85f,h,-l*.71f),pt(s*w*.67f,1.51f,-.624f),
                  pt(s*w*.67f,1.51f,.63f),pt(s*w*.85f,h,1.37f),glass);
     }
+    for (int s=-1; s<=1; s+=2)
+        lamp_glow(pt(s*w*.679f,.59f,-l-.061f),.53f,0xff341f,.45f);
 }
 
 void vehicles(void)
@@ -349,8 +362,13 @@ void vehicles(void)
     float rise = G.car.airborne ? G.car.lift : ramp_lift(V.distance,G.car.x);
     float pitch = s.slope + G.car.pitch;
     if (rise > 0 && !G.car.airborne) pitch += .033f;
-    model(offset(base,0,rise+.036f,0),yaw,pitch,G.car.roll,paint_colors[paint]);
+    Color body = mix(paint_colors[paint],0x232553,.16f*V.night);
+    model(offset(base,0,rise+.036f,0),yaw,pitch,G.car.roll,body);
     coachwork();
+    for (int side=-1; side<=1; side+=2) {
+        lamp_glow(pt(side*.62f,.73f,-2.18f),.46f,0xff412f,G.car.braking?.67f:.32f);
+        if (G.car.boosting) lamp_glow(pt(side*.636f,.21f,-2.29f),.51f,0x46caff,.45f);
+    }
 }
 
 void effects(void)

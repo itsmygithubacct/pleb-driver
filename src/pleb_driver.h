@@ -71,7 +71,7 @@ typedef struct {
 typedef struct {
     bool active, passed, hit;
     Vehicle type;
-    int lane, group;
+    int lane, group, hitTicks;
     uint32_t color;
     float z, speed, cruise; /* relative metres, metres per second */
 } Traffic;
@@ -189,6 +189,7 @@ uint8_t *render_fb(void);
 
 bool term_init(int *w, int *h);
 bool term_present(const uint8_t *rgba, int w, int h);
+bool term_fast_frames(void);
 bool term_update(bool *changed);
 void term_report(double seconds);
 bool term_resize(int *w, int *h);

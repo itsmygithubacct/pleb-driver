@@ -21,7 +21,7 @@ const Setting settings[OPTIONS] = {
 
 static int cycle(int n, int count)
 {
-    return (n + count) % count;
+    return count > 1 ? (n + count) % count : 0;
 }
 
 void format_time(int ticks, char *text, size_t capacity)

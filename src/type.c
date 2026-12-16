@@ -45,6 +45,38 @@ float text_width(const char *str, float h)
     return w * h * .133f;
 }
 
+static unsigned character(char c)
+{
+    unsigned ch = (unsigned char)c;
+    if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
+    return ch > 127 ? '?' : ch;
+}
+
+/* Lettering on the gate lives in the scene, with the same depth test
+ * as the rest of the gantry. Don't show individual strokes at distance. */
+void sign_text(Point base, float height, const char *str, Color ink, Color color)
+{
+    if (base.z < 1) return;
+    float pixels = height*V.focal/base.z;
+    if (pixels < 6.5f) return;
+    color = mix(ink,color,(pixels-6.5f)*.4f);
+    float x = -.5f*text_width(str,height);
+    float dx = .133f*height, dy = height/7;
+    for (; *str; ++str) {
+        int advance = columns(*str);
+        float left = x - (6-advance)*.5f*dx;
+        const uint8_t *g = glyph[character(*str)];
+        for (int j=0; j<7; ++j) {
+            for (int i=0; i<5; ++i) {
+                if (!(g[j] & (16u>>i))) continue;
+                Point p = offset(base,left+(i+.5f)*dx,(6-j)*dy,0);
+                panel3(p,dx,dy,color);
+            }
+        }
+        x += advance*dx;
+    }
+}
+
 void label(float x, float y, float h, const char *str, Color color, int style)
 {
     float u = h * .133f;
@@ -55,9 +87,7 @@ void label(float x, float y, float h, const char *str, Color color, int style)
     int rows[8];
     for (int i=0; i<=7; ++i) rows[i] = (int)roundf(y+h*i/7.f);
     for (; *str; ++str) {
-        unsigned ch = (unsigned char)*str;
-        if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
-        if (ch > 127) ch = '?';
+        unsigned ch = character(*str);
         int advance = columns(*str);
         float left = x - (6-advance)*.5f*u;
         for (int j=0; j<7; ++j) {

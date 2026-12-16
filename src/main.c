@@ -80,7 +80,7 @@ static int play(unsigned seed, bool save, bool stats)
         if (t >= frame-.0005) {
             render_frame();
             ok = term_present(render_fb(),w,h);
-            double period = running() && opt(OPT_FPS) ? tick : tick * 2;
+            double period = term_fast_frames() ? tick : tick * 2;
             /* A static sheet needs only a heartbeat in case the final
              * update was dropped by a saturated presentation queue. */
             changed = false;
@@ -123,7 +123,7 @@ int main(int argc, char **argv)
 {
     unsigned seed = 1337, ticks = 3600, w = 1000, h = 640, frames = 240;
     if (argc == 2) {
-        if (!strcmp(argv[1],"--version")) { puts("pleb-driver 0.2.0"); return 0; }
+        if (!strcmp(argv[1],"--version")) { puts("pleb-driver 0.2.0-dev"); return 0; }
         if (!strcmp(argv[1],"--help")) return usage(0);
         if (!strcmp(argv[1],"--sound-test")) return pd_sound_check() ? 0 : 1;
         if (!strcmp(argv[1],"--input-test")) return input_test();

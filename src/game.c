@@ -282,6 +282,13 @@ static void impact(Traffic *t)
     c->boostDelay = 1.1f;
     t->hit = true;
     G.sparkSide = t->lane == 0 ? (c->x > 0 ? -1 : 1) : (float)t->lane;
+    if (!t->lane) {
+        for (int i = 0; i < MAX_TRAFFIC; ++i) {
+            const Traffic *mate = &G.traffic[i];
+            if (mate->active && mate != t && mate->group == t->group)
+                G.sparkSide = (float)-mate->lane;
+        }
+    }
     c->sideSpeed = -G.sparkSide * 5;
     G.shake = 1;
     G.sparks = 26;
@@ -289,6 +296,16 @@ static void impact(Traffic *t)
     notice(HIT, (int)roundf(hit), TICK_HZ);
     if (c->health > 0)
         pd_sound_play(PD_SOUND_TRAFFIC_IMPACT, .76f, t->type == TRUCK ? .82f : 1);
+}
+
+static bool clears_roof(const Traffic *t)
+{
+    if (!G.car.airborne) return false;
+    /* Use the roof height at the other axle, including a raised ramp.
+     * The underside of the coupe sits 14 cm above the wheel contact. */
+    static const float height[] = {1.51f, 2.18f, 3.39f};
+    float road = ramp_lift(G.distance+t->z,traffic_x(t));
+    return G.car.lift + .14f > height[t->type] + road;
 }
 
 /* Pack mates hold two distinct lanes. A faster pack matches the slower
@@ -314,15 +331,18 @@ static void advance_traffic(float travel)
         float old = t->z;
         t->z += t->speed * TICK_DT - travel;
         float reach = vehicle_half_length(t->type) + 1.85f;
-        if (t->z < -14 || t->z > 520 || (t->hit && t->z > 22)) {
+        if (t->hit) ++t->hitTicks;
+        if (t->z < -14 || t->z > 520 || t->hitTicks >= 54 ||
+            (t->passed && t->z >= -reach)) {
             t->active = false;
             continue;
         }
         if (t->passed || t->hit) continue;
         if (t->z < -reach) {
             if (old >= -reach) pass_vehicle(t);
-        } else if (t->z < reach && c->grace <= 0 && c->lift < 1.45f &&
-                   fabsf(traffic_x(t) - c->x) < vehicle_half_width(t->type) + .78f)
+        } else if (t->z < reach && c->grace <= 0 &&
+                   fabsf(traffic_x(t) - c->x) < vehicle_half_width(t->type) + .78f &&
+                   !clears_roof(t))
             impact(t);
     }
     fill_traffic();
