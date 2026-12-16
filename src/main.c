@@ -52,6 +52,7 @@ static int play(unsigned seed, bool save, bool stats)
     const double tick = 1. / TICK_HZ;
     double start = now(), next = start, frame = next;
     bool changed = true;
+    int refreshes = 0;
     while (ok && !stopping && !G.quit) {
         double t = now();
         /* Never simulate a backlog from a suspended or blocked terminal. */
@@ -78,13 +79,18 @@ static int play(unsigned seed, bool save, bool stats)
         if (changed && !running()) frame = t;
         if (animate && frame > t + 2*tick) frame = t;
         if (t >= frame-.0005) {
-            render_frame();
+            if (changed || animate || !refreshes) render_frame();
             ok = term_present(render_fb(),w,h);
             double period = term_fast_frames() ? tick : tick * 2;
-            /* A static sheet needs only a heartbeat in case the final
-             * update was dropped by a saturated presentation queue. */
+            /* A full transport queue can drop the first static frame on
+             * pause or resize. Repeat the canvas twice before idling. */
+            if (animate) refreshes = 0;
+            else {
+                if (changed) refreshes = 2;
+                else if (refreshes) --refreshes;
+                period = refreshes ? tick * 7 : 1;
+            }
             changed = false;
-            if (!animate) period = 1;
             frame += period;
             if (frame < t) frame = t+period;
         }

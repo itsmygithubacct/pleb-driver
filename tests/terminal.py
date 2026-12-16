@@ -84,6 +84,18 @@ def exercise(binary, directory, enhanced, delayed=False):
             last = current
         raise RuntimeError("Expected a static menu")
 
+    def resized(size):
+        # Discard a straggler from the old window. With no more input,
+        # a dropped first repaint must be replaced before the idle heartbeat.
+        for _ in range(20):
+            first = frame()
+            if first[:2] == size:
+                start = time.monotonic()
+                assert frame() == first
+                assert time.monotonic() - start < .85
+                return first
+        raise RuntimeError(f"Missing resized frame {size!r}")
+
     try:
         until(QUERY)
         response = (b"\033[?15u" if enhanced else b"") + b"\033[?1;2c"
@@ -128,13 +140,12 @@ def exercise(binary, directory, enhanced, delayed=False):
         for _ in range(4):
             frame()
         resize(tty, 40, 12)
-        tiny = settled(b"")
-        assert tiny[:2] == (320, 176), tiny
+        tiny = resized((320, 176))
         assert settled(esc) == tiny
         assert settled(b"q") != tiny
         assert settled(b"\r") == tiny
         resize(tty, 100, 31)
-        assert settled(b"")[:2] == (800, 480)
+        resized((800, 480))
         send(b"q")
         frame()
         send(b"d\r")
