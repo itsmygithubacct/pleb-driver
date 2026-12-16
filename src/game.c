@@ -1,580 +1,502 @@
 #include "pleb_driver.h"
-#include "terrain3d.h"
+#include "road.h"
+
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 GameState G;
 
-float clampf(float v, float lo, float hi)
+const char *const mode_names[MODES] = {"Coast Tour", "Endless"};
+const char *const level_names[LEVELS] = {"Cruise", "Sport", "Pro"};
+const char *const paint_names[PAINTS] = {
+    "Ignition", "Glacier", "Lagoon", "Orchid", "Citrus", "Midnight", "Trophy"
+};
+const uint32_t paint_colors[PAINTS] = {
+    0xf33537, 0xe6eff7, 0x12cfbc, 0xbb69ec, 0xff7425, 0x4665cb, 0xffc52d
+};
+const char *const paint_goals[PAINTS] = {
+    "Factory red", "Factory white", "Reach the first gate", "Chain 8 passes",
+    "Finish a tour", "Drive 6 km in Endless", "Win a gold medal"
+};
+
+int gate_seconds(void)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+    if (G.mode == ENDLESS || G.profile.level == CRUISE) return 0;
+    return G.profile.level == PRO ? 27 : 32;
 }
 
-void frand_seed(uint32_t seed)
+int medal_target(int rank)
 {
-    G.rng = seed ? seed : 0x6d2b79f5u;
+    /* Finish for bronze. Sport and Pro also have silver and gold times. */
+    if (rank == 3) return 101 * TICK_HZ;
+    if (rank == 2) return 114 * TICK_HZ;
+    return 0;
 }
 
-float frandf(void)
+int medal(int ticks)
+{
+    if (ticks <= 0) return 0;
+    if (ticks <= medal_target(3)) return 3;
+    if (ticks <= medal_target(2)) return 2;
+    return 1;
+}
+
+bool paint_open(int index)
+{
+    const Profile *p = &G.profile;
+    switch (index) {
+    case 0: case 1: return true;
+    case 2:
+        for (int m = 0; m < MODES; ++m)
+            for (int l = 0; l < LEVELS; ++l)
+                if (p->records[m][l].meters >= LEG_METERS) return true;
+        break;
+    case 3: return p->bestChain >= 8;
+    case 4: return p->finishes > 0;
+    case 5:
+        for (int l = 0; l < LEVELS; ++l)
+            if (p->records[ENDLESS][l].meters >= TOUR_METERS) return true;
+        break;
+    case 6:
+        return medal(p->records[TOUR][SPORT].time) == 3 ||
+               medal(p->records[TOUR][PRO].time) == 3;
+    }
+    return false;
+}
+
+static unsigned paints(void)
+{
+    unsigned mask = 0;
+    for (int i = 0; i < PAINTS; ++i)
+        if (paint_open(i)) mask |= 1u << i;
+    return mask;
+}
+
+static void improve(int *value, int current)
+{
+    if (current > *value) {
+        *value = current < MAX_RECORD ? current : MAX_RECORD;
+        G.dirty = true;
+    }
+}
+
+/* Bank partial progress as well as finishes, even on a deliberate restart. */
+static void bank_run(void)
+{
+    unsigned before = paints();
+    Profile *p = &G.profile;
+    Record *r = &p->records[G.mode][p->level];
+    if (G.score > r->score) G.newRecord = true;
+    improve(&r->score, G.score);
+    improve(&r->meters, (int)G.distance);
+    improve(&p->bestChain, G.bestChain);
+    improve(&p->bestAir, G.jumps);
+    if (G.mode == TOUR && G.outcome == COMPLETED) {
+        improve(&p->finishes, p->finishes + 1);
+        if (r->time == 0 || G.ticks < r->time) {
+            r->time = G.ticks;
+            G.newTime = true;
+            G.dirty = true;
+        }
+    }
+    G.unlocked |= paints() & ~before;
+}
+
+static uint32_t random_next(void)
 {
     uint32_t x = G.rng;
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    G.rng = x;
-    return (x >> 8) * (1.0f / 16777216.0f);
+    return G.rng = x;
 }
 
-float road_center(float z)
+float vehicle_half_width(Vehicle type)
 {
-    return terrain3d_road_center(z);
+    return type == TRUCK ? 1.17f : (type == VAN ? 1.03f : .94f);
 }
 
-float road_half_width(float z)
+float vehicle_half_length(Vehicle type)
 {
-    (void)z;
-    return terrain3d_road_half_width();
+    return type == TRUCK ? 3.6f : (type == VAN ? 2.55f : 2.06f);
 }
 
-float road_curve(float z)
+float traffic_x(const Traffic *t)
 {
-    return (road_center(z + 5.0f) - road_center(z - 5.0f)) * 0.1f;
+    return t->lane * road_at(G.distance + t->z).half * (2.f / 3);
 }
 
-float ramp_height(float z)
-{
-    float rise = terrain3d_road_height(z + 9.0f) - terrain3d_road_height(z - 5.0f);
-    return clampf(rise * 0.45f, 0.0f, 3.2f);
-}
-
-bool road_has_ramp(float z)
-{
-    return ramp_height(z) > 0.08f;
-}
-
-float game_safe_speed(void)
-{
-    return G.car.boosting ? 245.0f : 215.0f;
-}
-
-static void reset_arrays(void)
-{
-    memset(G.traffic, 0, sizeof G.traffic);
-    memset(G.particles, 0, sizeof G.particles);
-    memset(G.speedLines, 0, sizeof G.speedLines);
-}
-
-static void add_particle(float x, float y, float vx, float vy,
-                         float life, float size, uint32_t color)
-{
-    for (int i = 0; i < MAX_PARTICLES; i++) {
-        Particle *p = &G.particles[i];
-        if (p->active) continue;
-        p->active = true;
-        p->x = x;
-        p->y = y;
-        p->vx = vx;
-        p->vy = vy;
-        p->life = life;
-        p->maxLife = life;
-        p->size = size;
-        p->color = color;
-        return;
-    }
-}
-
-static void add_screen_burst(float x, float y, int count, uint32_t color)
-{
-    for (int i = 0; i < count; i++) {
-        float a = frandf() * 6.2831853f;
-        float sp = 70.0f + frandf() * 260.0f;
-        add_particle(x, y, cosf(a) * sp, sinf(a) * sp,
-                     0.35f + frandf() * 0.75f,
-                     2.0f + frandf() * 5.0f, color);
-    }
-}
-
-static void add_speed_line(void)
-{
-    for (int i = 0; i < MAX_SPEED_LINES; i++) {
-        SpeedLine *s = &G.speedLines[i];
-        if (s->active) continue;
-        s->active = true;
-        s->x = frandf() * G.W;
-        s->y = G.H * (0.28f + frandf() * 0.45f);
-        s->length = 18.0f + frandf() * 60.0f;
-        s->life = 0.15f + frandf() * 0.10f;
-        return;
-    }
-}
-
-static uint32_t traffic_color_for_type(int type)
+static void spawn_vehicle(float z, int lane, float speed, bool single)
 {
     static const uint32_t colors[] = {
-        0xe44736, 0x39a4ff, 0xf4c542, 0x2dd4bf, 0xf97316, 0xd946ef
+        0x3891e0, 0xfcb132, 0xe0e6ef, 0x40cfa1, 0xb693f0, 0xf77148, 0x59bfe4
     };
-    if (type == TRAFFIC_TRUCK) return 0x6bd4ff;
-    if (type == TRAFFIC_BARRIER) return 0xffb000;
-    return colors[(int)(frandf() * 6.0f) % 6];
-}
-
-static Traffic *free_traffic(void)
-{
-    for (int i = 0; i < MAX_TRAFFIC; i++)
-        if (!G.traffic[i].active) return &G.traffic[i];
-    return NULL;
-}
-
-static void spawn_one(float z)
-{
-    Traffic *t = free_traffic();
-    if (!t) return;
-
-    float r = frandf();
-    int type = r < 0.72f ? TRAFFIC_CAR : (r < 0.90f ? TRAFFIC_TRUCK : TRAFFIC_BARRIER);
-    static const float lanes[] = { -5.6f, 0.0f, 5.6f };
-    float lane = lanes[(int)(frandf() * 3.0f) % 3];
-    if (type == TRAFFIC_BARRIER)
-        lane = (frandf() < 0.5f ? -3.0f : 3.0f);
-
-    float half = road_half_width(z);
-    memset(t, 0, sizeof *t);
-    t->active = true;
-    t->z = z;
-    t->x = clampf(lane + (frandf() - 0.5f) * 0.35f, -half + 0.9f, half - 0.9f);
-    t->type = type;
-    t->w = type == TRAFFIC_TRUCK ? 1.55f : (type == TRAFFIC_BARRIER ? 2.3f : 1.25f);
-    t->h = type == TRAFFIC_TRUCK ? 1.65f : (type == TRAFFIC_BARRIER ? 0.75f : 1.05f);
-    t->color = traffic_color_for_type(type);
-}
-
-static void spawn_until(float ahead)
-{
-    if (G.lastSpawnZ < G.car.distance + 100.0f)
-        G.lastSpawnZ = G.car.distance + 100.0f;
-
-    while (G.lastSpawnZ < G.car.distance + ahead) {
-        G.lastSpawnZ += 72.0f + frandf() * 70.0f;
-        spawn_one(G.lastSpawnZ);
-        if (frandf() < 0.08f)
-            spawn_one(G.lastSpawnZ + 6.0f + frandf() * 12.0f);
+    for (int i = 0; i < MAX_TRAFFIC; ++i) {
+        Traffic *t = &G.traffic[i];
+        if (t->active) continue;
+        unsigned type = random_next() % 10;
+        *t = (Traffic){
+            .active = true, .z = z, .lane = lane, .group = G.nextGroup,
+            .speed = speed, .cruise = speed,
+            .type = single && type < 2 ? TRUCK : (type < 4 ? VAN : COUPE),
+            .color = colors[random_next() % ARRAY_COUNT(colors)]
+        };
+        return;
     }
 }
 
-static void trigger_crash(const char *reason)
+static void fill_traffic(void)
 {
-    if (G.state != GS_PLAYING) return;
-    if (getenv("PD_DEBUG"))
-        fprintf(stderr, "crash: %s dist=%.1f x=%.2f speed=%.1f hp=%.1f\n",
-                reason, G.car.distance, G.car.x, G.car.speed, G.car.health);
-    G.state = GS_CRASHED;
-    G.car.crashed = true;
-    G.crashTimer = 0.0f;
-    G.cameraShake = 24.0f;
-    G.screenFlash = 1.0f;
-    if (G.score > G.bestScore) G.bestScore = G.score;
-    add_screen_burst(G.W * 0.5f, G.H * 0.74f, 70, 0xffb000);
-    add_screen_burst(G.W * 0.5f, G.H * 0.74f, 35, 0xffffff);
+    float furthest = 0;
+    for (int i = 0; i < MAX_TRAFFIC; ++i)
+        if (G.traffic[i].active && G.traffic[i].z > furthest)
+            furthest = G.traffic[i].z;
+
+    while (furthest < 355.f) {
+        bool opener = G.nextGroup == 0 && G.distance < 10;
+        float z = opener ? 155.f : fmaxf(145.f, furthest + G.waveGap);
+        if (G.mode == TOUR && z + G.distance > TOUR_METERS) break;
+
+        int lane = opener ? -1 : (int)(random_next() % 3) - 1;
+        float speed = 16 + random_next() % 10;
+        int heat = G.leg < 6 ? G.leg : 6;
+        int chance = 7 + 4 * heat + 9 * G.profile.level;
+        bool pair = G.nextGroup >= 3 && (int)(random_next() % 100) < chance;
+        spawn_vehicle(z, lane, speed, !pair);
+        if (pair) {
+            int other = (lane + 2 + (int)(random_next() % 2)) % 3 - 1;
+            spawn_vehicle(z + 2, other, speed, false);
+        }
+        ++G.nextGroup;
+        G.waveGap = 111.f - G.profile.level * 15.f - heat * 4.f + random_next() % 40;
+        furthest = z;
+    }
 }
 
-void game_reset_to_title(void)
+void game_clear_controls(void)
 {
-    G.state = GS_TITLE;
-    G.car.x = 0.0f;
-    G.car.speed = 0.0f;
-    G.car.distance = 0.0f;
-    G.car.boost = 100.0f;
-    G.car.health = 100.0f;
-    G.car.steer = 0.0f;
-    G.car.sideSpeed = 0.0f;
-    G.car.yaw = G.car.pitch = G.car.roll = 0.0f;
-    G.car.y = G.car.vy = G.car.airTime = 0.0f;
-    G.car.airborne = false;
-    G.car.boosting = false;
-    G.car.crashed = false;
-    G.holdAccel = G.holdBrake = G.holdLeft = G.holdRight = G.holdBoost = 0.0f;
-    G.crashTimer = 0.0f;
-    G.cameraShake = 0.0f;
-    G.screenFlash = 0.0f;
-    G.score = 0;
-    G.bonusScore = 0;
-    G.combo = 0;
-    G.lastSpawnZ = 0.0f;
-    G.lastRampZ = -999.0f;
-    reset_arrays();
+    G.held = (Controls){0};
+    G.gasTicks = G.brakeTicks = G.leftTicks = G.rightTicks = G.boostTicks = 0;
 }
 
-void game_start_run(void)
+static void reset_run(void)
 {
-    reset_arrays();
-    G.state = GS_PLAYING;
-    G.car.x = 0.0f;
-    G.car.speed = 52.0f;
-    G.car.distance = 0.0f;
-    G.car.boost = 100.0f;
-    G.car.health = 100.0f;
-    G.car.steer = 0.0f;
-    G.car.sideSpeed = 0.0f;
-    G.car.yaw = G.car.pitch = G.car.roll = 0.0f;
-    G.car.y = G.car.vy = G.car.airTime = 0.0f;
-    G.car.airborne = false;
-    G.car.boosting = false;
-    G.car.crashed = false;
-    G.score = 0;
-    G.bonusScore = 0;
-    G.combo = 0;
-    G.crashTimer = 0.0f;
-    G.cameraShake = 0.0f;
-    G.screenFlash = 0.0f;
-    G.lastSpawnZ = 110.0f;
-    G.lastRampZ = -999.0f;
-    spawn_until(720.0f);
+    if (G.phase == DRIVING) bank_run();
+    G = (GameState){
+        .W = G.W, .H = G.H, .profile = G.profile, .readOnly = G.readOnly,
+        .sessionSeed = G.sessionSeed, .focused = G.focused, .dirty = G.dirty,
+        .mode = G.mode, .car = {.health = 100, .boost = 100}
+    };
+}
+
+void game_home(void)
+{
+    reset_run();
+    G.menu = (Menu){.page = HOME, .row = G.mode};
+    road_init(TOUR_SEED);
 }
 
 void game_init(int w, int h, uint32_t seed)
 {
-    memset(&G, 0, sizeof G);
-    G.W = w;
-    G.H = h;
-    frand_seed(seed);
-    terrain3d_generate(seed);
-    G.roadSeed = 5000.0f * frandf() + 100.0f;
-    game_reset_to_title();
+    G = (GameState){.W = w, .H = h, .sessionSeed = seed, .focused = true};
+    profile_defaults(&G.profile);
+    game_home();
 }
 
-void game_shutdown(void)
+void game_start(Mode mode, uint32_t seed)
 {
+    reset_run();
+    G.phase = DRIVING;
+    G.mode = mode;
+    G.seed = G.rng = seed ? seed : TOUR_SEED;
+    G.car.speed = 17.f;
+    G.remaining = (gate_seconds() + 10) * TICK_HZ;
+    road_init(G.seed);
+    fill_traffic();
+    pd_sound_play(SFX_GO, .55f, 1.f);
 }
 
-static void tick_holds(void)
+static void finish(Outcome outcome)
 {
-    if (G.holdAccel > 0) G.holdAccel -= TICK_DT;
-    if (G.holdBrake > 0) G.holdBrake -= TICK_DT;
-    if (G.holdLeft > 0) G.holdLeft -= TICK_DT;
-    if (G.holdRight > 0) G.holdRight -= TICK_DT;
-    if (G.holdBoost > 0) G.holdBoost -= TICK_DT;
-    if (G.holdAccel < 0) G.holdAccel = 0;
-    if (G.holdBrake < 0) G.holdBrake = 0;
-    if (G.holdLeft < 0) G.holdLeft = 0;
-    if (G.holdRight < 0) G.holdRight = 0;
-    if (G.holdBoost < 0) G.holdBoost = 0;
+    G.outcome = outcome;
+    G.phase = FINISHING;
+    G.car.boosting = false;
+    game_clear_controls();
+    bank_run();
+    if (outcome == WRECKED) pd_sound_play(PD_SOUND_CRASH, .85f, 1);
+    else pd_sound_play(outcome == COMPLETED ? SFX_FINISH : SFX_BACK, .68f, 1);
 }
 
-static void update_particles(void)
+static void notice(Notice kind, int reward, int duration)
 {
-    for (int i = 0; i < MAX_PARTICLES; i++) {
-        Particle *p = &G.particles[i];
-        if (!p->active) continue;
-        p->life -= TICK_DT;
-        if (p->life <= 0.0f) {
-            p->active = false;
-            continue;
-        }
-        p->vy += 210.0f * TICK_DT;
-        p->x += p->vx * TICK_DT;
-        p->y += p->vy * TICK_DT;
-        p->vx *= 0.985f;
-        p->vy *= 0.985f;
-    }
-
-    for (int i = 0; i < MAX_SPEED_LINES; i++) {
-        SpeedLine *s = &G.speedLines[i];
-        if (!s->active) continue;
-        s->life -= TICK_DT;
-        s->y += (180.0f + G.car.speed * 1.35f) * TICK_DT;
-        if (s->life <= 0.0f || s->y > G.H + s->length)
-            s->active = false;
-    }
+    if (G.noticeTicks > 0 && G.notice == GATE && kind != HIT) return;
+    G.notice = kind;
+    G.reward = reward;
+    G.noticeTicks = duration;
 }
 
-static void update_traffic(void)
+static void earn(int points)
 {
-    for (int i = 0; i < MAX_TRAFFIC; i++) {
+    G.bonus += points;
+    if (G.bonus > MAX_RECORD) G.bonus = MAX_RECORD;
+}
+
+static void refill(float amount)
+{
+    G.car.boost = fminf(100, G.car.boost + amount);
+}
+
+static void break_chain(void)
+{
+    G.chain = G.chainTicks = 0;
+}
+
+static void pass_vehicle(Traffic *t)
+{
+    t->passed = true;
+    if (t->hit || G.car.grace > 0 || G.car.shoulder) return;
+    bool close = !G.car.airborne &&
+        fabsf(traffic_x(t) - G.car.x) < vehicle_half_width(t->type) + 1.75f;
+    ++G.passes;
+    if (close) ++G.nearPasses;
+    ++G.chain;
+    G.chainTicks = 5 * TICK_HZ;
+    if (G.chain > G.bestChain) G.bestChain = G.chain;
+    int points = (close ? 100 : 35) * (G.chain > 5 ? 5 : G.chain);
+    earn(points);
+    refill(close ? 14 : 6);
+    notice(close ? CLOSE_PASS : PASS, points, 53);
+    pd_sound_play(SFX_PASS, close ? .6f : .24f, close ? 1.35f : 1);
+}
+
+static void impact(Traffic *t)
+{
+    Car *c = &G.car;
+    float hit = t->type == TRUCK ? 41 : (t->type == VAN ? 34 : 29);
+    if (G.profile.level == CRUISE) hit *= .48f;
+    if (G.profile.level == PRO) hit *= 1.18f;
+    c->health = fmaxf(0, c->health - hit);
+    c->speed = fmaxf(t->speed * .9f, c->speed * .56f);
+    c->boosting = false;
+    c->grace = 1.35f;
+    c->boostDelay = 1.1f;
+    t->hit = true;
+    G.sparkSide = t->lane == 0 ? (c->x > 0 ? -1 : 1) : (float)t->lane;
+    c->sideSpeed = -G.sparkSide * 5;
+    G.shake = 1;
+    G.sparks = 26;
+    break_chain();
+    notice(HIT, (int)roundf(hit), TICK_HZ);
+    if (c->health > 0)
+        pd_sound_play(PD_SOUND_TRAFFIC_IMPACT, .76f, t->type == TRUCK ? .82f : 1);
+}
+
+/* Pack mates hold two distinct lanes. A faster pack matches the slower
+ * pack ahead before it can close the last escape lane. */
+static void advance_traffic(float travel)
+{
+    Car *c = &G.car;
+    for (int i = 0; i < MAX_TRAFFIC; ++i) {
         Traffic *t = &G.traffic[i];
         if (!t->active) continue;
-        float rel = t->z - G.car.distance;
-        if (rel < -40.0f) {
+        float target = t->cruise;
+        for (int j = 0; j < MAX_TRAFFIC; ++j) {
+            Traffic *lead = &G.traffic[j];
+            float gap = lead->z - t->z;
+            if (lead->active && lead->group != t->group && gap > 0 && gap < 70)
+                target = fminf(target, lead->speed + fmaxf(0, gap - 54) * .24f);
+        }
+        t->speed = target;
+    }
+    for (int i = 0; i < MAX_TRAFFIC; ++i) {
+        Traffic *t = &G.traffic[i];
+        if (!t->active) continue;
+        float old = t->z;
+        t->z += t->speed * TICK_DT - travel;
+        float reach = vehicle_half_length(t->type) + 1.85f;
+        if (t->z < -14 || t->z > 520 || (t->hit && t->z > 22)) {
             t->active = false;
             continue;
         }
-        if (!t->passed && rel < -2.0f) {
-            t->passed = true;
-            G.combo++;
-            G.bonusScore += 25 + G.combo * 3;
-        }
+        if (t->passed || t->hit) continue;
+        if (t->z < -reach) {
+            if (old >= -reach) pass_vehicle(t);
+        } else if (t->z < reach && c->grace <= 0 && c->lift < 1.45f &&
+                   fabsf(traffic_x(t) - c->x) < vehicle_half_width(t->type) + .78f)
+            impact(t);
     }
+    fill_traffic();
 }
 
-static void update_driving(void)
+float corner_pull(double z, float speed)
 {
-    CarState *c = &G.car;
-    tick_holds();
+    /* Road-relative tyre slip grows with lateral acceleration. Backing
+     * off lets the car settle without dragging it to a fixed lane. */
+    static const float slip[LEVELS] = {.060f, .132f, .172f};
+    float pull = road_at(z).bend * speed * speed * slip[G.profile.level];
+    return clampf(pull, -6.1f, 6.1f);
+}
 
-    bool accel = G.heldControls ? G.heldAccel : G.holdAccel > 0.0f;
-    bool brake = G.heldControls ? G.heldBrake : G.holdBrake > 0.0f;
-    bool left = G.heldControls ? G.heldLeft : G.holdLeft > 0.0f;
-    bool right = G.heldControls ? G.heldRight : G.holdRight > 0.0f;
-    bool boostDown = G.heldControls ? G.heldBoost : G.holdBoost > 0.0f;
-    bool boost = boostDown && c->boost > 0.5f && c->speed > 35.0f;
-    c->boosting = boost;
+static void drive_engine(Controls input, Road road)
+{
+    Car *c = &G.car;
+    c->braking = input.brake;
+    c->throttle = (input.accel || opt(OPT_THROTTLE)) && !input.brake;
+    float oldSpeed = c->speed;
+    bool wasBoosting = c->boosting;
+    c->boosting = input.boost && !c->braking && !c->shoulder &&
+                  c->speed > 8 && c->boost > (wasBoosting ? 0 : 7) &&
+                  c->grace < 1.f;
 
-    float throttle = accel ? 1.0f : 0.0f;
-    float brakePower = brake ? 1.0f : 0.0f;
-    float steerTarget = 0.0f;
-    if (left) steerTarget -= 1.0f;
-    if (right) steerTarget += 1.0f;
+    if (c->boosting) {
+        c->boost = fmaxf(0, c->boost - 26 * TICK_DT);
+        c->boostDelay = .9f;
+        if (!wasBoosting) pd_sound_play(PD_SOUND_BOOST, .5f, 1.f);
+    } else if (c->boostDelay > 0) {
+        c->boostDelay -= TICK_DT;
+    } else if (!c->shoulder && !c->airborne && c->speed > 8) {
+        refill((c->throttle ? 2.2f : 4.f) * TICK_DT);
+    }
 
-    c->steer += (steerTarget - c->steer) * clampf(10.0f * TICK_DT, 0.0f, 1.0f);
-    if (!left && !right)
-        c->steer *= 0.92f;
+    float v = c->speed;
+    float drag = 1.35f + .00138f * v * v;
+    float power = c->throttle ? 13.5f - .127f * v : 0;
+    float force = power - drag - 13.f * road.slope;
+    if (v > 58 && !c->boosting) force -= (v - 58) * .95f;
+    if (c->braking) force -= 24;
+    if (c->shoulder) force -= 7 + .32f * v;
+    if (c->airborne) force *= .21f;
+    if (c->boosting) force += 21;
+    c->speed = clampf(v + force * TICK_DT, 0, 76);
+    if (!c->throttle && !c->boosting && c->speed < .18f) c->speed = 0;
+    c->pitch += ((c->speed - oldSpeed) * .085f - c->pitch) * .15f;
+}
 
-    float worldX = road_center(c->distance) + c->x;
-    float ground = terrain3d_height(worldX, c->distance);
-    float groundAhead = terrain3d_height(road_center(c->distance + 9.0f) + c->x,
-                                         c->distance + 9.0f);
-    float slope = clampf((groundAhead - ground) / 9.0f, -0.55f, 0.55f);
-    float half = road_half_width(c->distance);
-    float roadOff = fabsf(c->x) - half;
-    bool onRoad = roadOff <= 0.0f;
-    float grip = onRoad ? 1.0f : clampf(0.50f - roadOff * 0.035f, 0.22f, 0.55f);
-    float drag = c->airborne ? 0.025f : (onRoad ? 0.088f : 0.190f);
-    float engine = onRoad ? 90.0f : 58.0f;
-    float slopeAccel = -slope * 70.0f;
-
-    c->speed += (engine * throttle + 145.0f * (boost ? 1.0f : 0.0f) -
-                 170.0f * brakePower + slopeAccel) * TICK_DT;
-    c->speed -= c->speed * drag * TICK_DT;
-    c->speed = clampf(c->speed, 0.0f, game_safe_speed());
-
-    if (boost) c->boost -= 34.0f * TICK_DT;
-    else c->boost += (c->speed < 170.0f ? 9.5f : 5.0f) * TICK_DT;
-    c->boost = clampf(c->boost, 0.0f, 100.0f);
-
-    float oldDistance = c->distance;
-    c->distance += c->speed * TICK_DT;
-
-    float curveDelta = road_center(c->distance) - road_center(oldDistance);
-    c->x -= curveDelta * 0.78f;
-    float steerPower = (5.4f + c->speed * 0.052f) * grip;
-    if (c->airborne) steerPower *= 0.18f;
-    c->sideSpeed += c->steer * steerPower * TICK_DT;
-    c->sideSpeed -= c->sideSpeed * (c->airborne ? 0.45f : (3.9f * grip + 0.65f)) * TICK_DT;
-    c->sideSpeed = clampf(c->sideSpeed, -22.0f, 22.0f);
+static void drive_steering(Controls input, Road road)
+{
+    Car *c = &G.car;
+    static const float response[] = {.81f, 1.f, 1.18f};
+    float turn = (float)input.right - input.left;
+    float sense = response[opt(OPT_STEER)];
+    float rate = turn * c->steer < 0 || turn == 0 ? .30f : .17f * sense;
+    c->steer += (turn - c->steer) * rate;
+    float v = c->speed;
+    float grip = c->shoulder ? .81f : 1;
+    float slip = corner_pull(G.distance, v);
+    float lateral = c->steer * (7.7f + v * .031f) * sense * grip;
+    lateral -= slip * (c->braking ? .55f : 1);
+    if (c->shoulder) lateral -= copysignf(2.7f, c->x);
+    float slow = clampf(v / 12.f, 0, 1);
+    c->sideSpeed += (lateral * slow - c->sideSpeed) * (c->airborne ? .047f : .23f);
     c->x += c->sideSpeed * TICK_DT;
-
-    half = road_half_width(c->distance);
-    float off = fabsf(c->x) - half;
-    if (off > 0.0f && !c->airborne) {
-        c->health -= (4.5f + off * 9.0f + fabsf(c->sideSpeed) * 0.55f) * TICK_DT;
-        c->speed -= (12.0f + off * 18.0f) * TICK_DT;
-        if (fabsf(c->sideSpeed) > 0.01f) {
-            float oldSide = c->sideSpeed;
-            c->sideSpeed -= copysignf((7.0f + off * 4.0f) * TICK_DT, c->sideSpeed);
-            if (oldSide * c->sideSpeed < 0.0f)
-                c->sideSpeed = 0.0f;
-        }
-        c->speed = fmaxf(0.0f, c->speed);
-        G.cameraShake = fmaxf(G.cameraShake, 4.0f + off * 3.0f);
-        if ((G.frameCount & 3) == 0)
-            add_particle(G.W * 0.5f + (c->x > 0 ? 1 : -1) * 34.0f, G.H * 0.82f,
-                         (frandf() - 0.5f) * 80.0f,
-                         -90.0f - frandf() * 70.0f, 0.35f, 3.0f, 0xcab47c);
+    c->yaw += ((c->sideSpeed * .013f + c->steer * .062f) - c->yaw) * .19f;
+    c->roll += ((-.057f * c->steer - slip * .012f) - c->roll) * .12f;
+    float edge = road.half - .38f;
+    c->x = clampf(c->x, -edge - 1.3f, edge + 1.3f);
+    c->shoulder = !c->airborne && fabsf(c->x) > edge;
+    if (c->shoulder && v > 2) {
+        break_chain();
+        float wear = (fabsf(c->x) - edge) * (G.profile.level == CRUISE ? .06f : .18f);
+        c->health = fmaxf(0, c->health - wear * v * TICK_DT);
+        G.shake = fmaxf(G.shake, .18f * slow);
     }
+}
 
-    float ramp = ramp_height(c->distance);
-    if (!c->airborne && ramp > 0.82f && c->speed > 82.0f &&
-        fabsf(c->distance - G.lastRampZ) > 90.0f) {
+static void drive_air(double previous)
+{
+    Car *c = &G.car;
+    Ramp r = road_ramp(previous);
+    if (!c->airborne && previous < r.z && G.distance >= r.z &&
+        c->speed >= 28 && ramp_lift(r.z, c->x) > 0) {
         c->airborne = true;
-        c->y = 0.08f;
-        c->vy = 4.0f + c->speed * 0.018f + ramp * 1.4f;
-        c->airTime = 0.0f;
-        G.lastRampZ = c->distance;
-        G.screenFlash = fmaxf(G.screenFlash, 0.18f);
+        c->lift = RAMP_HEIGHT;
+        c->vy = 6.3f + .065f * c->speed;
+        c->airTime = 0;
+        pd_sound_play(PD_SOUND_JUMP_TAKEOFF, .56f, .98f);
     }
-
-    if (c->airborne) {
-        c->airTime += TICK_DT;
-        c->vy -= 13.5f * TICK_DT;
-        c->y += c->vy * TICK_DT;
-        c->pitch += (boost ? -0.12f : 0.05f) * TICK_DT;
-        c->roll += (c->steer * 0.55f + c->sideSpeed * 0.012f) * TICK_DT;
-        if (c->y <= 0.0f && c->vy < 0.0f) {
-            c->airborne = false;
-            c->y = 0.0f;
-            if (fabsf(c->x) > road_half_width(c->distance) + 6.5f) {
-                trigger_crash("landing");
-                return;
-            }
-            if (fabsf(c->x) > road_half_width(c->distance) + 1.0f)
-                c->health -= 14.0f;
-            G.bonusScore += 100 + (int)(c->airTime * 150.0f);
-            G.combo += 2;
-            G.cameraShake = fmaxf(G.cameraShake, 4.0f + fabsf(c->vy) * 0.55f);
-            c->pitch *= 0.35f;
-            c->roll *= 0.35f;
-            c->sideSpeed *= 0.82f;
-        }
-    } else {
-        float terrainPitch = atan2f(groundAhead - ground, 9.0f);
-        c->pitch += (terrainPitch * 0.65f - c->pitch) * 0.12f;
-        c->roll += (-c->steer * 0.22f - c->sideSpeed * 0.020f - c->roll) * 0.13f;
-    }
-    c->yaw += (c->steer * 0.28f + c->sideSpeed * 0.018f - c->yaw) * 0.12f;
-
-    for (int i = 0; i < MAX_TRAFFIC; i++) {
-        Traffic *t = &G.traffic[i];
-        if (!t->active) continue;
-        float rel = t->z - c->distance;
-        if (rel < -1.5f || rel > 8.0f || c->airborne) continue;
-        float hitW = t->w * 0.5f + 0.72f;
-        if (fabsf(t->x - c->x) <= hitW) {
-            float damage = t->type == TRAFFIC_TRUCK ? 42.0f :
-                           (t->type == TRAFFIC_BARRIER ? 34.0f : 26.0f);
-            c->health -= damage;
-            c->speed *= t->type == TRAFFIC_TRUCK ? 0.42f : 0.56f;
-            G.combo = 0;
-            G.cameraShake = 18.0f;
-            G.screenFlash = 0.55f;
-            t->active = false;
-            add_screen_burst(G.W * 0.5f + (t->x - c->x) * 26.0f, G.H * 0.74f,
-                             36, t->color);
-            pd_sound_play(PD_SOUND_TRAFFIC_IMPACT, 0.78f,
-                          t->type == TRAFFIC_TRUCK ? 0.82f : 1.0f);
-            if (c->health <= 0.0f) {
-                trigger_crash("traffic");
-                return;
-            }
+    if (!c->airborne) return;
+    c->airTime += TICK_DT;
+    c->vy -= 18 * TICK_DT;
+    c->lift += c->vy * TICK_DT;
+    c->pitch = c->vy * .014f;
+    if (c->lift <= 0) {
+        c->lift = c->vy = 0;
+        c->airborne = false;
+        G.shake = .46f;
+        pd_sound_play(PD_SOUND_JUMP_LANDING, .66f, .97f);
+        if (fabsf(c->x) <= road_at(G.distance).half - .38f) {
+            ++G.jumps;
+            int points = 100 + (int)(c->airTime * 120);
+            earn(points);
+            refill(18);
+            notice(LANDING, points, 65);
         }
     }
+}
 
-    if (c->health <= 0.0f || fabsf(c->x) > half + 6.5f) {
-        trigger_crash(fabsf(c->x) > half + 6.5f ? "offroad" : "health");
-        return;
+static void tick_driving(void)
+{
+    if (G.ticks < MAX_RECORD) ++G.ticks;
+    Car *c = &G.car;
+    Controls input = G.held;
+#define LATCH(key, timer) if (G.timer > 0) { input.key = true; --G.timer; }
+    LATCH(accel, gasTicks)
+    LATCH(brake, brakeTicks)
+    LATCH(left, leftTicks)
+    LATCH(right, rightTicks)
+    LATCH(boost, boostTicks)
+#undef LATCH
+    if (G.noticeTicks > 0 && --G.noticeTicks == 0) G.notice = NOTICE_NONE;
+    if (G.chainTicks > 0 && --G.chainTicks == 0) break_chain();
+    c->grace = fmaxf(0, c->grace - TICK_DT);
+    Road road = road_at(G.distance);
+    drive_engine(input, road);
+    drive_steering(input, road);
+    double previous = G.distance;
+    float travel = c->speed * TICK_DT;
+    G.distance += travel;
+    drive_air(previous);
+    advance_traffic(travel);
+
+    if (gate_seconds() && --G.remaining <= 5 * TICK_HZ &&
+        G.remaining > 0 && G.remaining % TICK_HZ == 0)
+        pd_sound_play(SFX_WARNING, .48f, 1);
+    if (G.mode == TOUR && G.distance > TOUR_METERS) G.distance = TOUR_METERS;
+    G.score = (int)G.distance + G.bonus;
+    if (G.score > MAX_RECORD) G.score = MAX_RECORD;
+
+    if (c->health <= 0) {
+        finish(WRECKED);
+    } else if (G.distance >= (G.leg + 1) * LEG_METERS) {
+        ++G.leg;
+        if ((G.mode == TOUR && G.leg == DISTRICTS) || G.distance >= MAX_RECORD) {
+            finish(COMPLETED);
+            return;
+        }
+        if (gate_seconds()) G.remaining += gate_seconds() * TICK_HZ;
+        c->health = fminf(100, c->health + (G.profile.level == PRO ? 12 : 20));
+        refill(30);
+        notice(GATE, gate_seconds(), 126);
+        bank_run();
+        pd_sound_play(SFX_GATE, .64f, 1);
+    } else if (gate_seconds() && G.remaining <= 0) {
+        finish(TIMED_OUT);
     }
-
-    if (c->speed > 130.0f) {
-        int lines = (int)((c->speed - 120.0f) / 38.0f);
-        for (int i = 0; i < lines; i++)
-            if (frandf() < 0.42f) add_speed_line();
-    }
-
-    G.score = (int)c->distance + G.combo * 8 + G.bonusScore;
-    if (G.score > G.bestScore) G.bestScore = G.score;
-    spawn_until(760.0f);
-    update_traffic();
 }
 
 void game_tick(void)
 {
-    G.frameCount++;
-
-    if (G.state == GS_PLAYING) {
-        update_driving();
-    } else if (G.state == GS_CRASHED) {
-        G.crashTimer += TICK_DT;
-        if (G.crashTimer > 1.45f)
-            G.state = GS_GAMEOVER;
-    } else if (G.state == GS_TITLE) {
-        G.car.distance += 22.0f * TICK_DT;
+    if (G.muteTicks > 0) --G.muteTicks;
+    if (showroom_active())
+        G.uiTicks = (G.uiTicks + 1) % (TICK_HZ * 3600);
+    if (G.menu.page == DRIVE) {
+        G.shake *= .9f;
+        if (G.sparks > 0) --G.sparks;
+        if (G.phase == DRIVING) tick_driving();
+        else if (G.phase == FINISHING && ++G.endTicks >= 54) {
+            G.phase = RESULTS;
+            G.menu = (Menu){.page = SUMMARY};
+        }
     }
-
-    update_particles();
-    G.cameraShake *= 0.90f;
-    if (G.cameraShake < 0.05f) G.cameraShake = 0.0f;
-    G.screenFlash *= 0.88f;
-    if (G.screenFlash < 0.01f) G.screenFlash = 0.0f;
     pd_sound_update();
-}
-
-static void hold_for_key(int key)
-{
-    const float hold = 0.090f;
-    if (key == KEY_UP || key == 'w' || key == 'W') G.holdAccel = hold;
-    if (key == KEY_DOWN || key == 's' || key == 'S') G.holdBrake = hold;
-    if (key == KEY_LEFT || key == 'a' || key == 'A') G.holdLeft = hold;
-    if (key == KEY_RIGHT || key == 'd' || key == 'D') G.holdRight = hold;
-    if (key == ' ') G.holdBoost = hold;
-}
-
-void game_set_held_controls(bool available, bool accel, bool brake,
-                            bool left, bool right, bool boost)
-{
-    G.heldControls = available;
-    G.heldAccel = available && accel;
-    G.heldBrake = available && brake;
-    G.heldLeft = available && left;
-    G.heldRight = available && right;
-    G.heldBoost = available && boost;
-    if (available)
-        G.holdAccel = G.holdBrake = G.holdLeft = G.holdRight =
-            G.holdBoost = 0.0f;
-}
-
-void game_handle_key(int key)
-{
-    if (key == 'q' || key == 'Q') {
-        G.quit = true;
-        return;
-    }
-
-    switch (G.state) {
-    case GS_TITLE:
-        if (key == KEY_ENTER || key == ' ') game_start_run();
-        break;
-    case GS_PLAYING:
-        if (key == KEY_ESC) {
-            game_reset_to_title();
-            return;
-        }
-        hold_for_key(key);
-        break;
-    case GS_CRASHED:
-        break;
-    case GS_GAMEOVER:
-        if (key == KEY_ENTER || key == ' ') game_start_run();
-        else if (key == KEY_ESC) game_reset_to_title();
-        break;
-    default:
-        break;
-    }
-}
-
-void game_autopilot_tick(void)
-{
-    if (G.state == GS_TITLE || G.state == GS_GAMEOVER) {
-        game_start_run();
-        return;
-    }
-    if (G.state != GS_PLAYING) return;
-
-    float target = 0.0f;
-    float nearest = 9999.0f;
-    for (int i = 0; i < MAX_TRAFFIC; i++) {
-        Traffic *t = &G.traffic[i];
-        if (!t->active) continue;
-        float rel = t->z - G.car.distance;
-        if (rel < 24.0f || rel > 220.0f || rel > nearest) continue;
-        if (fabsf(t->x - G.car.x) < 1.75f) {
-            nearest = rel;
-            target = t->x <= 0.0f ? 2.45f : -2.45f;
-        }
-    }
-    if (fabsf(target) < 0.01f)
-        target = -road_curve(G.car.distance + 65.0f) * 42.0f;
-    target = clampf(target, -road_half_width(G.car.distance) + 1.0f,
-                    road_half_width(G.car.distance) - 1.0f);
-
-    if (G.car.x < target - 0.25f) G.holdRight = 0.11f;
-    else if (G.car.x > target + 0.25f) G.holdLeft = 0.11f;
-
-    if (G.car.speed < 158.0f) G.holdAccel = 0.11f;
-    else if (G.car.speed > 188.0f) G.holdBrake = 0.10f;
-    else G.holdAccel = 0.08f;
-
-    if (G.car.boost > 70.0f && G.car.speed < 178.0f && nearest > 150.0f)
-        G.holdBoost = 0.08f;
 }

@@ -1,151 +1,175 @@
-#include "scene3d.h"
-#include <math.h>
+#include "draw.h"
 
-Vec3 vec3(float x, float y, float z)
+/* Road coordinates are relative to a moving tangent plane. Shearing the
+ * centreline instead of yawing each segment keeps the full road width at
+ * every depth, even at the apex of a bend. */
+Slice sample_road(double z)
 {
-    Vec3 v = { x, y, z };
-    return v;
+    Road r = road_at(z);
+    float d = (float)(z - V.distance);
+    Point p = xyz(r.x - V.origin.x - V.heading * d - V.lateral,
+                  r.y - V.origin.y - V.grade * d, d + V.back);
+    return (Slice){p, r.half, r.slope - V.grade, r.heading - V.heading, r.bend, z};
 }
 
-Vec3 vec3_add(Vec3 a, Vec3 b)
+bool visible(Point p, float radius, float height)
 {
-    return vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+    return p.z > .7f && p.z < 355 &&
+        (p.x + radius) * V.focal > -V.cx * p.z &&
+        (p.x - radius) * V.focal < (V.w - V.cx) * p.z &&
+        (V.eye - p.y - height) * V.focal < (V.h - V.cy) * p.z &&
+        (V.eye - p.y) * V.focal > -V.cy * p.z;
 }
 
-Vec3 vec3_sub(Vec3 a, Vec3 b)
+typedef struct { float x, y, depth; } Vertex;
+
+static inline Vertex screen(Point p)
 {
-    return vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+    Pixel q = project(p);
+    return (Vertex){q.x, q.y, 1 / p.z};
 }
 
-Vec3 vec3_scale(Vec3 v, float s)
+static inline void span(int row, float left, float right, float depth, float dx, Color col)
 {
-    return vec3(v.x * s, v.y * s, v.z * s);
-}
-
-float vec3_dot(Vec3 a, Vec3 b)
-{
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-Vec3 vec3_cross(Vec3 a, Vec3 b)
-{
-    return vec3(a.y * b.z - a.z * b.y,
-                a.z * b.x - a.x * b.z,
-                a.x * b.y - a.y * b.x);
-}
-
-Vec3 vec3_norm(Vec3 v)
-{
-    float len = sqrtf(vec3_dot(v, v));
-    if (len <= 0.00001f) return vec3(0.0f, 0.0f, 0.0f);
-    return vec3_scale(v, 1.0f / len);
-}
-
-static Vec3 rotate_inverse(Vec3 v, float yaw, float pitch, float roll)
-{
-    float cy = cosf(yaw), sy = sinf(yaw);
-    float x1 = v.x * cy - v.z * sy;
-    float z1 = v.x * sy + v.z * cy;
-
-    float cp = cosf(pitch), sp = sinf(pitch);
-    float y2 = v.y * cp - z1 * sp;
-    float z2 = v.y * sp + z1 * cp;
-
-    float cr = cosf(roll), sr = sinf(roll);
-    float x3 = x1 * cr - y2 * sr;
-    float y3 = x1 * sr + y2 * cr;
-    return vec3(x3, y3, z2);
-}
-
-Vec3 scene3d_rotate(Vec3 v, float yaw, float pitch, float roll)
-{
-    float cp = cosf(pitch), sp = sinf(pitch);
-    float y1 = v.y * cp - v.z * sp;
-    float z1 = v.y * sp + v.z * cp;
-
-    float cr = cosf(roll), sr = sinf(roll);
-    float x2 = v.x * cr - y1 * sr;
-    float y2 = v.x * sr + y1 * cr;
-
-    float cy = cosf(yaw), sy = sinf(yaw);
-    return vec3(x2 * cy + z1 * sy, y2, -x2 * sy + z1 * cy);
-}
-
-Camera3D camera3d_make(int screenW, int screenH, Vec3 pos,
-                       float yaw, float pitch, float roll,
-                       float fovDegrees, float centerY)
-{
-    Camera3D cam;
-    cam.pos = pos;
-    cam.yaw = yaw;
-    cam.pitch = pitch;
-    cam.roll = roll;
-    cam.screenW = screenW;
-    cam.screenH = screenH;
-    cam.cx = screenW * 0.5f;
-    cam.cy = centerY;
-    cam.nearZ = 2.0f;
-    cam.farZ = 900.0f;
-
-    float fov = fovDegrees * 0.01745329252f;
-    cam.focal = (screenH * 0.5f) / tanf(fov * 0.5f);
-    return cam;
-}
-
-bool camera3d_project(const Camera3D *cam, Vec3 world, ScreenPoint *out)
-{
-    Vec3 rel = vec3_sub(world, cam->pos);
-    Vec3 p = rotate_inverse(rel, cam->yaw, cam->pitch, cam->roll);
-    if (p.z <= cam->nearZ || p.z >= cam->farZ) return false;
-
-    out->x = cam->cx + (p.x * cam->focal) / p.z;
-    out->y = cam->cy - (p.y * cam->focal) / p.z;
-    out->depth = p.z;
-    out->scale = cam->focal / p.z;
-    return true;
-}
-
-void scene3d_box_vertices(const Box3D *box, Vec3 out[8])
-{
-    Vec3 local[8] = {
-        { -box->half.x, -box->half.y, -box->half.z },
-        {  box->half.x, -box->half.y, -box->half.z },
-        {  box->half.x,  box->half.y, -box->half.z },
-        { -box->half.x,  box->half.y, -box->half.z },
-        { -box->half.x, -box->half.y,  box->half.z },
-        {  box->half.x, -box->half.y,  box->half.z },
-        {  box->half.x,  box->half.y,  box->half.z },
-        { -box->half.x,  box->half.y,  box->half.z },
-    };
-
-    for (int i = 0; i < 8; i++)
-        out[i] = vec3_add(box->center,
-                          scene3d_rotate(local[i], box->yaw, box->pitch, box->roll));
-}
-
-float scene3d_face_depth(const Camera3D *cam, const Vec3 *verts,
-                         const int *indices, int count)
-{
-    float total = 0.0f;
-    int used = 0;
-    for (int i = 0; i < count; i++) {
-        Vec3 rel = vec3_sub(verts[indices[i]], cam->pos);
-        Vec3 p = rotate_inverse(rel, cam->yaw, cam->pitch, cam->roll);
-        total += p.z;
-        used++;
+    int start = (int)ceilf(left - .5f);
+    int end = (int)ceilf(right - .5f);
+    if (start < 0) start = 0;
+    if (end > V.w) end = V.w;
+    if (start >= end) return;
+    size_t index = (size_t)row * V.w;
+    float *z = V.depth + index;
+    uint32_t *pixels = V.canvas.px + index;
+    depth += (start + .5f - left) * dx;
+    for (int x = start; x < end; ++x) {
+        if (depth >= z[x]) {
+            z[x] = depth;
+            pixels[x] = col;
+        }
+        depth += dx;
     }
-    return used ? total / used : 0.0f;
 }
 
-float scene3d_face_light(const Vec3 *verts, const int *indices,
-                         int count, Vec3 lightDir)
+static void half_triangle(Vertex a, Vertex b, Vertex lo, Vertex hi,
+                          float dx, bool shortLeft, Color col)
 {
-    if (count < 3) return 0.6f;
-    Vec3 a = verts[indices[0]];
-    Vec3 b = verts[indices[1]];
-    Vec3 c = verts[indices[2]];
-    Vec3 n = vec3_norm(vec3_cross(vec3_sub(b, a), vec3_sub(c, a)));
-    lightDir = vec3_norm(lightDir);
-    float d = fabsf(vec3_dot(n, lightDir));
-    return 0.42f + d * 0.58f;
+    int y0 = (int)ceilf(lo.y - .5f);
+    int y1 = (int)ceilf(hi.y - .5f);
+    if (y0 < 0) y0 = 0;
+    if (y1 > V.h) y1 = V.h;
+    if (y0 >= y1 || hi.y == lo.y) return;
+    float step1 = (b.x - a.x) / (b.y - a.y);
+    float step2 = (hi.x - lo.x) / (hi.y - lo.y);
+    float l = a.x + (y0 + .5f - a.y) * step1;
+    float r = lo.x + (y0 + .5f - lo.y) * step2;
+    float dz;
+    if (shortLeft) {
+        float tmp = step1; step1 = step2; step2 = tmp;
+        tmp = l; l = r; r = tmp;
+        dz = (hi.depth - lo.depth) / (hi.y - lo.y);
+        a = lo;
+    } else dz = (b.depth - a.depth) / (b.y - a.y);
+    float d = a.depth + (y0 + .5f - a.y) * dz;
+    for (int y = y0; y < y1; ++y) {
+        span(y, l, r, d, dx, col);
+        d += dz;
+        l += step1;
+        r += step2;
+    }
+}
+
+/* Reciprocal depth is linear in screen space. Sampling pixel centres with
+ * a half-open fill rule keeps neighbouring lane strips watertight. */
+static inline void raster(Vertex a, Vertex b, Vertex c, Color col)
+{
+    if ((a.x < 0 && b.x < 0 && c.x < 0) ||
+        (a.x >= V.w && b.x >= V.w && c.x >= V.w)) return;
+    if (a.y > b.y) { Vertex t = a; a = b; b = t; }
+    if (a.y > c.y) { Vertex t = a; a = c; c = t; }
+    if (b.y > c.y) { Vertex t = b; b = c; c = t; }
+    if (c.y <= 0 || a.y >= V.h || c.y - a.y < .0001f) return;
+    float t = (b.y - a.y) / (c.y - a.y);
+    float base = b.x - (a.x + t * (c.x - a.x));
+    if (fabsf(base) < .0001f) return;
+    float dx = (b.depth - (a.depth + (c.depth - a.depth) * t)) / base;
+    col |= 0xff000000;
+    half_triangle(a, c, a, b, dx, base < 0, col);
+    half_triangle(a, c, b, c, dx, base < 0, col);
+}
+
+#define NEAR_PLANE 0.65f
+
+static void clip_near(const Point *p, int count, Color col)
+{
+    Vertex polygon[8];
+    int n = 0;
+    Point a = p[count - 1];
+    for (int i = 0; i < count; ++i) {
+        Point b = p[i];
+        if ((a.z < NEAR_PLANE) != (b.z < NEAR_PLANE)) {
+            float t = (NEAR_PLANE - a.z) / (b.z - a.z);
+            polygon[n++] = screen(xyz(a.x + (b.x - a.x) * t,
+                                     a.y + (b.y - a.y) * t, NEAR_PLANE));
+        }
+        if (b.z >= NEAR_PLANE) polygon[n++] = screen(b);
+        a = b;
+    }
+    for (int i = 2; i < n; ++i) raster(polygon[0], polygon[i-1], polygon[i], col);
+}
+
+void triangle(Point a, Point b, Point c, Color col)
+{
+    if (a.z < NEAR_PLANE || b.z < NEAR_PLANE || c.z < NEAR_PLANE) {
+        Point p[] = {a, b, c};
+        clip_near(p, 3, col);
+    } else raster(screen(a), screen(b), screen(c), col);
+}
+
+void quad(Point a, Point b, Point c, Point d, Color col)
+{
+    if (a.z < NEAR_PLANE || b.z < NEAR_PLANE || c.z < NEAR_PLANE || d.z < NEAR_PLANE) {
+        Point p[] = {a, b, c, d};
+        clip_near(p, 4, col);
+    } else {
+        Vertex v0 = screen(a), v1 = screen(b), v2 = screen(c), v3 = screen(d);
+        raster(v0, v1, v2, col);
+        raster(v0, v2, v3, col);
+    }
+}
+
+/* Billboard rooted at its bottom centre, for lights, signs and foliage. */
+void panel3(Point p, float w, float h, Color c)
+{
+    if (p.z < NEAR_PLANE) return;
+    Pixel q = project(p);
+    float hw = w * q.scale * .5f;
+    int lo = (int)ceilf(q.y - h * q.scale - .5f);
+    int hi = (int)ceilf(q.y - .5f);
+    if (lo < 0) lo = 0;
+    if (hi > V.h) hi = V.h;
+    for (int y = lo; y < hi; ++y)
+        span(y, q.x - hw, q.x + hw, 1 / p.z, 0, c | 0xff000000);
+}
+
+void beam(Point a, Point b, float radius, Color col)
+{
+    float x = b.x - a.x, y = b.y - a.y;
+    float len = sqrtf(x*x + y*y);
+    if (len < .001f) return;
+    float dx = -y * radius / len, dy = x * radius / len;
+    quad(offset(a, dx, dy, 0), offset(b, dx, dy, 0),
+         offset(b, -dx, -dy, 0), offset(a, -dx, -dy, 0), col);
+}
+
+void block(Point p, float width, float height, float length, Color color)
+{
+    float x = width * .5f, z = length * .5f;
+    Point a = offset(p, -x, 0, -z), b = offset(p, x, 0, -z);
+    Point c = offset(p, x, 0, z), d = offset(p, -x, 0, z);
+    Point aa = offset(a, 0, height, 0), bb = offset(b, 0, height, 0);
+    Point cc = offset(c, 0, height, 0), dd = offset(d, 0, height, 0);
+    quad(a, b, bb, aa, color);
+    if (p.x > 0) quad(a, d, dd, aa, tint(color, .74f));
+    else quad(b, c, cc, bb, tint(color, 1.14f));
+    if (aa.y < V.eye) quad(aa, bb, cc, dd, tint(color, 1.27f));
+    if (a.y > V.eye) quad(a, b, c, d, tint(color, .65f));
 }

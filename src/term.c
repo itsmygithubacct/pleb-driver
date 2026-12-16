@@ -1,99 +1,162 @@
 #include "pleb_driver.h"
-#include "kitty_framebuffer.h"
-#include "kitty_keyboard_posix.h"
+#include "kitty_terminal_session.h"
 
-#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
 
-static kittyfb_session framebuffer;
-static kittykb_terminal keyboard;
-static bool framebuffer_active;
-static bool keyboard_active;
-static volatile int shutdown_claimed;
+static kittyts_session terminal;
+static unsigned down;
+static volatile sig_atomic_t active;
+static kittyfb_stats totals;
+static const char *transport;
+static bool key_events;
 
-bool term_init(int *outW, int *outH)
+bool term_init(int *w, int *h)
 {
-    kittyfb_options framebuffer_options;
-    kittykb_terminal_options keyboard_options;
-
-    kittyfb_session_init(&framebuffer);
-    kittyfb_options_init(&framebuffer_options);
-    framebuffer_options.install_winch_handler = false;
-    if (kittyfb_start(&framebuffer, STDIN_FILENO, STDOUT_FILENO,
-                      &framebuffer_options) != 0)
+    kittyts_options options;
+    kittyts_options_init(&options);
+    options.focus_events = true;
+    options.bracketed_paste = true;
+    options.framebuffer.install_winch_handler = false;
+    options.framebuffer.min_width = 160;
+    options.framebuffer.min_height = 96;
+    kittyts_session_init(&terminal);
+    if (kittyts_start(&terminal, STDIN_FILENO, STDOUT_FILENO, &options) != 0)
         return false;
-    framebuffer_active = true;
-    shutdown_claimed = 0;
-
-    kittykb_terminal_init(&keyboard);
-    kittykb_terminal_options_init(&keyboard_options);
-    keyboard_options.flags = KITTYKB_FLAGS_KEY_STATE;
-    keyboard_options.make_raw = false;
-    keyboard_options.make_nonblocking = false;
-    if (kittykb_terminal_start(&keyboard, STDIN_FILENO, STDOUT_FILENO,
-                               &keyboard_options) != 0) {
-        int error = errno;
-        kittyfb_stop(&framebuffer);
-        framebuffer_active = false;
-        errno = error;
-        return false;
-    }
-    keyboard_active = true;
-    *outW = kittyfb_width(&framebuffer);
-    *outH = kittyfb_height(&framebuffer);
+    active = true;
+    transport = kittyts_active_transport(&terminal) == KITTYFB_TRANSPORT_SHM ? "shm" : "inline";
+    *w = kittyts_width(&terminal);
+    *h = kittyts_height(&terminal);
     return true;
 }
 
-void term_present(const uint8_t *rgba, int w, int h)
+bool term_resize(int *w, int *h)
 {
-    if (framebuffer_active)
-        (void)kittyfb_present(&framebuffer, rgba, w, h);
+    return kittyts_check_resize(&terminal, w, h);
 }
 
-int term_read_input(void)
+bool term_present(const uint8_t *rgba, int w, int h)
 {
-    if (!keyboard_active) { errno = EINVAL; return -1; }
-    return kittykb_terminal_read(&keyboard);
+    return kittyts_present(&terminal, rgba, w, h);
 }
 
-bool term_next_key_event(kittykb_event *event)
+/* Track individual sources: releasing Up must not cancel a held W. A
+ * short press and release in the same input batch still gets one tick. */
+static unsigned control(int key)
 {
-    return keyboard_active && kittykb_input_next(&keyboard.input, event);
+    const int keys[] = {'w',KEY_UP,'s',KEY_DOWN,'a',KEY_LEFT,'d',KEY_RIGHT,' '};
+    for (int i = 0; i < ARRAY_COUNT(keys); ++i)
+        if (keys[i] == key) return 1u << i;
+    return 0;
 }
 
-bool term_key_down(uint32_t key)
+static void on_key(kittykb_event event)
 {
-    return keyboard_active && kittykb_input_key_down(&keyboard.input, key);
-}
-
-bool term_has_release_events(void)
-{
-    return keyboard_active &&
-           kittykb_input_has_release_events(&keyboard.input);
-}
-
-static bool claim_shutdown(void)
-{
-    if (!framebuffer_active) return false;
-    return !__sync_lock_test_and_set(&shutdown_claimed, 1);
-}
-
-void term_shutdown(void)
-{
-    if (!claim_shutdown()) return;
-    if (keyboard_active) {
-        (void)kittykb_terminal_stop(&keyboard);
-        keyboard_active = false;
+    bool release = event.action == KITTYKB_ACTION_RELEASE;
+    if (release) event.modifiers = 0;
+    int key = game_key_from_event(&event);
+    if (key < 0) return;
+    unsigned bit = control(key);
+    if (release) {
+        down &= ~bit;
+        return;
     }
-    kittyfb_stop(&framebuffer);
-    framebuffer_active = false;
+    if (event.action != KITTYKB_ACTION_PRESS) return;
+    if (running() && bit && key_events) {
+        down |= bit;
+        if (bit & 3) G.gasTicks = 1;
+        if (bit & 12) G.brakeTicks = 1;
+        if (bit & 48) G.leftTicks = 1;
+        if (bit & 192) G.rightTicks = 1;
+        if (bit & 256) G.boostTicks = 1;
+        return;
+    }
+    game_key(key);
+    if (!running()) down = 0;
+}
+
+bool term_update(bool *changed)
+{
+    struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP|POLLERR|POLLNVAL))) return false;
+    if (kittyts_read_input(&terminal) < 0 || kittyts_failed(&terminal)) return false;
+    /* A busy terminal can answer the capability query after the initial
+     * probe timeout. Honor that answer before dispatching the batch. */
+    key_events = kittyts_has_release_events(&terminal);
+    kittyin_event event;
+    while (kittyts_next_event(&terminal, &event)) {
+        *changed = true;
+        if (event.kind == KITTYIN_EVENT_FOCUS) {
+            game_focus(event.data.focus.focused);
+            down = 0;
+        } else if (event.kind == KITTYIN_EVENT_KEY) on_key(event.data.key);
+    }
+    if (!running()) down = 0;
+    G.held = (Controls){down&3, down&12, down&48, down&192, down&256};
+    return true;
 }
 
 void term_emergency_restore(void)
 {
-    static const char keyboard_pop[] = "\x1b\\\x1b[<u";
-    if (!claim_shutdown()) return;
-    if (keyboard_active)
-        (void)write(STDOUT_FILENO, keyboard_pop, sizeof keyboard_pop - 1);
-    kittyfb_emergency_restore(&framebuffer);
+    if (active) kittyts_emergency_restore(&terminal);
+}
+
+static void finish_packets(void)
+{
+    /* Wait briefly for the last asynchronous graphics packet before the
+     * input layer pops the keyboard stack. On a stall keep the SDK's full
+     * interrupted-packet recovery sequence. */
+    for (int i = 0; i < 60; ++i) {
+        kittyfb_stats stats;
+        kittyts_get_stats(&terminal, &stats);
+        if (stats.encode_failures) return;
+        if (stats.frames_presented == stats.frames_encoded + stats.frames_dropped) {
+#if KITTYFB_VERSION_MAJOR == 0 && KITTYFB_VERSION_MINOR == 4 && KITTYFB_VERSION_PATCH == 0
+            /* The pinned 0.4.0 reuses its emergency prefix and redundant
+             * sync resets on ordinary exits. Kilix reports a stray ST.
+             * Match that exact legacy sequence only, on a drained stream,
+             * preserving image deletes, cursor and alt-screen controls.
+             * Remove this shim with the next framebuffer pin. */
+            static const char prefix[] = "\033[?2026l\033\\";
+            static const char reset[] = "\033[?2026l";
+            kittyfb_session *fb = &terminal.framebuffer;
+            char *s = fb->emergency;
+            if (strncmp(s, prefix, sizeof prefix-1) == 0) {
+                char *clean = s + sizeof prefix-1;
+                char *end = strstr(clean, reset);
+                if (end) {
+                    memmove(end, end + sizeof reset-1, strlen(end + sizeof reset-1)+1);
+                    fb->emergency_length = strlen(clean);
+                    memmove(s, clean, fb->emergency_length+1);
+                }
+            }
+#endif
+            return;
+        }
+        nanosleep(&(struct timespec){.tv_nsec=1000000}, NULL);
+    }
+}
+
+void term_shutdown(void)
+{
+    if (!active) return;
+    finish_packets();
+    kittyts_get_stats(&terminal, &totals);
+    kittyts_stop(&terminal);
+    active = false;
+}
+
+void term_report(double seconds)
+{
+    fprintf(stderr, "Driver %s, %s, %.2f s: %llu submitted, %llu encoded (%.1f/s), "
+            "%llu dropped, %llu failed.\n",transport,
+            key_events ? "key events" : "press only", seconds,
+            (unsigned long long)totals.frames_presented,
+            (unsigned long long)totals.frames_encoded,
+            seconds > 0 ? totals.frames_encoded / seconds : 0,
+            (unsigned long long)totals.frames_dropped,
+            (unsigned long long)totals.encode_failures);
 }

@@ -1,6 +1,7 @@
 #include "pleb_driver.h"
-#include <limits.h>
-#include <math.h>
+#include "checks.h"
+
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,287 +9,150 @@
 #include <time.h>
 #include <unistd.h>
 
-static void on_signal(int sig)
+static volatile sig_atomic_t stopping;
+
+static void stop(int signal_number)
 {
-    (void)sig;
-    pd_sound_emergency_stop();
+    stopping = signal_number;
+}
+
+static void fatal(int signal_number)
+{
     term_emergency_restore();
-    _exit(1);
+    _exit(128 + signal_number);
 }
 
-static bool event_matches_letter(const kittykb_event *event, char lower)
+static double now(void)
 {
-    char upper = (char)(lower - 'a' + 'A');
-    return kittykb_event_matches_key(event, (uint32_t)(unsigned char)lower) ||
-           kittykb_event_matches_key(event, (uint32_t)(unsigned char)upper);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-static int game_key_from_event(const kittykb_event *event)
+static int play(unsigned seed, bool save, bool stats)
 {
-    static const char letters[] = "acdqsw";
-    for (size_t i = 0; i < sizeof letters - 1; i++)
-        if (event_matches_letter(event, letters[i])) return letters[i];
-
-    switch (event->key) {
-    case KITTYKB_KEY_ENTER: return KEY_ENTER;
-    case KITTYKB_KEY_BACKSPACE: return KEY_BACKSPACE;
-    case KITTYKB_KEY_TAB: return KEY_TAB;
-    case KITTYKB_KEY_ESCAPE: return KEY_ESC;
-    case KITTYKB_KEY_UP: return KEY_UP;
-    case KITTYKB_KEY_DOWN: return KEY_DOWN;
-    case KITTYKB_KEY_RIGHT: return KEY_RIGHT;
-    case KITTYKB_KEY_LEFT: return KEY_LEFT;
-    default:
-        return event->key <= (uint32_t)INT_MAX ? (int)event->key : -1;
-    }
-}
-
-static bool driving_control_key(int key)
-{
-    return key == KEY_UP || key == KEY_DOWN || key == KEY_LEFT ||
-           key == KEY_RIGHT || key == 'w' || key == 's' || key == 'a' ||
-           key == 'd' || key == ' ';
-}
-
-static bool interrupt_event(const kittykb_event *event)
-{
-    return event->key == 3u ||
-           (event_matches_letter(event, 'c') &&
-            (event->modifiers & KITTYKB_MOD_CTRL) != 0u);
-}
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
-
-static void sleep_ms(double ms)
-{
-    if (ms <= 0.0) return;
-    struct timespec ts = {
-        (time_t)(ms / 1000.0),
-        (long)(fmod(ms, 1000.0) * 1000000.0)
-    };
-    nanosleep(&ts, NULL);
-}
-
-static void dump_ppm(const char *path)
-{
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", G.W, G.H);
-    const uint8_t *p = render_fb();
-    for (int i = 0; i < G.W * G.H; i++)
-        fwrite(p + i * 4, 1, 3, f);
-    fclose(f);
-    printf("wrote %s\n", path);
-}
-
-static int selftest(unsigned seed, int ticks)
-{
-    if (ticks <= 0) ticks = 3600;
-    game_init(1000, 640, seed);
-
-    int crashes = 0;
-    for (int i = 0; i < ticks; i++) {
-        game_autopilot_tick();
-        game_tick();
-        if (!isfinite(G.car.x) || !isfinite(G.car.speed) ||
-            !isfinite(G.car.distance) || !isfinite(G.car.boost)) {
-            printf("FAIL: non-finite state at tick %d\n", i);
-            game_shutdown();
-            return 1;
-        }
-        if (G.state == GS_GAMEOVER) {
-            crashes++;
-            game_start_run();
-        }
-        if (G.car.health < -100.0f || G.car.boost < -1.0f || G.car.boost > 101.0f) {
-            printf("FAIL: invalid meters at tick %d health=%.2f boost=%.2f\n",
-                   i, G.car.health, G.car.boost);
-            game_shutdown();
-            return 1;
-        }
-    }
-
-    printf("PASS: seed=%u ticks=%d distance=%d score=%d crashes=%d\n",
-           seed, ticks, (int)G.car.distance, G.score, crashes);
-    game_shutdown();
-    return 0;
-}
-
-static int input_test(void)
-{
-    int failures = 0;
-#define EXPECT(condition, label) do { \
-    if (!(condition)) { fprintf(stderr, "FAIL: %s\n", label); failures++; } \
-    else printf("PASS: %s\n", label); \
-} while (0)
-    game_init(1000, 640, 1337);
-    game_start_run();
-
-    game_set_held_controls(true, true, false, true, false, true);
-    game_tick();
-    EXPECT(G.car.steer < 0.0f && G.car.boosting,
-           "acceleration, steering, and boost apply simultaneously");
-
-    G.car.steer = 0.0f;
-    G.car.sideSpeed = 0.0f;
-    game_set_held_controls(true, true, false, true, true, false);
-    game_tick();
-    EXPECT(fabsf(G.car.steer) < 0.001f && !G.car.boosting,
-           "opposite steering holds cancel without releasing acceleration");
-
-    G.car.steer = 0.0f;
-    game_set_held_controls(true, true, false, false, true, false);
-    game_tick();
-    EXPECT(G.car.steer > 0.0f && G.heldAccel && !G.heldBoost,
-           "releasing one control preserves the other held controls");
-
-    game_set_held_controls(false, false, false, false, false, false);
-    G.car.steer = 0.0f;
-    game_handle_key('w');
-    game_handle_key('a');
-    game_handle_key(' ');
-    game_tick();
-    EXPECT(G.car.steer < 0.0f && G.car.boosting,
-           "legacy press-only fallback retains simultaneous latches");
-    for (int i = 0; i < 8; i++) game_tick();
-    EXPECT(G.holdAccel <= 0.0f && G.holdLeft <= 0.0f &&
-           G.holdBoost <= 0.0f && !G.car.boosting,
-           "legacy input latches expire without release events");
-
-    game_shutdown();
-#undef EXPECT
-    return failures ? 1 : 0;
-}
-
-static int render_test(unsigned seed)
-{
-    game_init(1000, 640, seed);
-    render_init(G.W, G.H);
-
-    render_frame();
-    dump_ppm("render_title.ppm");
-
-    game_start_run();
-    for (int i = 0; i < 260; i++) {
-        game_autopilot_tick();
-        game_tick();
-    }
-    render_frame();
-    dump_ppm("render_driving.ppm");
-
-    G.state = GS_CRASHED;
-    G.car.health = 0.0f;
-    G.cameraShake = 12.0f;
-    G.screenFlash = 0.4f;
-    render_frame();
-    dump_ppm("render_crashed.ppm");
-
-    G.state = GS_GAMEOVER;
-    G.screenFlash = 0.0f;
-    render_frame();
-    dump_ppm("render_gameover.ppm");
-
-    render_shutdown();
-    game_shutdown();
-    return 0;
-}
-
-static int run_interactive(const char *argv0)
-{
-    int w, h;
-    if (!term_init(&w, &h)) {
-        fprintf(stderr, "pleb-driver: needs an interactive kitty-protocol terminal\n");
-        fprintf(stderr, "or run --selftest / --render-test.\n");
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, stop);
+    signal(SIGHUP, stop);
+    int w,h;
+    if (!term_init(&w,&h)) {
+        fprintf(stderr,"pleb-driver needs a Kilix or kitty graphics terminal.\n");
         return 1;
     }
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    atexit(pd_sound_shutdown);
-    atexit(term_shutdown);
+    signal(SIGABRT, fatal);
+    signal(SIGSEGV, fatal);
+    signal(SIGFPE, fatal);
+    signal(SIGBUS, fatal);
 
-    game_init(w, h, (uint32_t)time(NULL));
-    render_init(w, h);
-    (void)pd_sound_init(argv0);
-    bool muted = false;
-
-    const double frameMs = 1000.0 / 30.0;
-    double next = now_ms();
-
-    while (!G.quit) {
-        kittykb_event event;
-        if (term_read_input() < 0) {
-            G.quit = true;
-            break;
+    game_init(w,h,seed);
+    if (save) profile_open();
+    else G.readOnly = true;
+    (void)pd_sound_init(false);
+    bool ok = render_init(w,h);
+    const double tick = 1. / TICK_HZ;
+    double start = now(), next = start, frame = next;
+    bool changed = true;
+    while (ok && !stopping && !G.quit) {
+        double t = now();
+        /* Never simulate a backlog from a suspended or blocked terminal. */
+        if (t-next > .125) next = t;
+        if (t < next) {
+            nanosleep(&(struct timespec){.tv_nsec=(long)((next-t)*1e9)},NULL);
+            continue;
         }
-        bool heldInput = term_has_release_events();
-        while (term_next_key_event(&event)) {
-            if (event.action != KITTYKB_ACTION_PRESS) continue;
-            if (interrupt_event(&event)) {
-                G.quit = true;
-                continue;
-            }
-            int key = game_key_from_event(&event);
-            if (key == 'm') {
-                muted = !muted;
-                pd_sound_set_muted(muted);
-                continue;
-            }
-            if (key < 0 || (heldInput && G.state == GS_PLAYING &&
-                            driving_control_key(key))) continue;
-            game_handle_key(key);
-        }
+        if (!term_update(&changed)) { ok = false; break; }
         if (G.quit) break;
-        game_set_held_controls(
-            heldInput,
-            term_key_down('w') || term_key_down(KITTYKB_KEY_UP),
-            term_key_down('s') || term_key_down(KITTYKB_KEY_DOWN),
-            term_key_down('a') || term_key_down(KITTYKB_KEY_LEFT),
-            term_key_down('d') || term_key_down(KITTYKB_KEY_RIGHT),
-            term_key_down(' '));
-
-        game_tick();
-        game_tick();
-
-        render_frame();
-        term_present(render_fb(), G.W, G.H);
-
-        next += frameMs;
-        double wait = next - now_ms();
-        if (wait < -100.0) next = now_ms();
-        sleep_ms(wait);
+        if (term_resize(&w,&h)) {
+            if (!render_init(w,h)) { ok = false; break; }
+            changed = true;
+        }
+        bool was_muting = G.muteTicks > 0;
+        Phase prev = G.phase;
+        do {
+            game_tick();
+            next += tick;
+        } while (t >= next);
+        profile_flush();
+        if ((was_muting && !G.muteTicks) || G.phase != prev) changed = true;
+        bool animate = running() || showroom_active() || G.phase == FINISHING;
+        if (changed && !running()) frame = t;
+        if (animate && frame > t + 2*tick) frame = t;
+        if (t >= frame-.0005) {
+            render_frame();
+            ok = term_present(render_fb(),w,h);
+            double period = running() && opt(OPT_FPS) ? tick : tick * 2;
+            /* A static sheet needs only a heartbeat in case the final
+             * update was dropped by a saturated presentation queue. */
+            changed = false;
+            if (!animate) period = 1;
+            frame += period;
+            if (frame < t) frame = t+period;
+        }
     }
-
+    profile_close();
+    term_shutdown();
+    if (stats) term_report(now()-start);
     pd_sound_shutdown();
     render_shutdown();
-    game_shutdown();
-    return 0;
+    if (!ok) fprintf(stderr,"pleb-driver: terminal or framebuffer unavailable.\n");
+    return stopping ? 128+stopping : !ok;
+}
+
+static bool number(const char *arg, unsigned limit, unsigned *out)
+{
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(arg,&end,10);
+    if (errno || *arg == '-' || end == arg || *end || n > limit) return false;
+    *out = (unsigned)n;
+    return true;
+}
+
+static int usage(int code)
+{
+    fputs("Usage: pleb-driver [--no-save] [--seed N] [--stats]\n"
+          "       pleb-driver --input-test | --sound-test | --version\n"
+          "       pleb-driver --selftest [seed [ticks]]\n"
+          "       pleb-driver --render-test [seed [width height]]\n"
+          "       pleb-driver --benchmark [width height [frames]]\n"
+          "Esc pauses. Choose Quit and confirm to exit.\n",code?stderr:stdout);
+    return code;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "--selftest")) {
-        unsigned seed = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 1337u;
-        int ticks = argc > 3 ? atoi(argv[3]) : 3600;
-        return selftest(seed, ticks);
+    unsigned seed = 1337, ticks = 3600, w = 1000, h = 640, frames = 240;
+    if (argc == 2) {
+        if (!strcmp(argv[1],"--version")) { puts("pleb-driver 0.2.0"); return 0; }
+        if (!strcmp(argv[1],"--help")) return usage(0);
+        if (!strcmp(argv[1],"--sound-test")) return pd_sound_check() ? 0 : 1;
+        if (!strcmp(argv[1],"--input-test")) return input_test();
     }
-    if (argc > 1 && !strcmp(argv[1], "--input-test")) {
-        return input_test();
+    if (argc >= 2 && !strcmp(argv[1],"--selftest")) {
+        if (argc > 4 || (argc > 2 && !number(argv[2],UINT32_MAX,&seed)) ||
+            (argc > 3 && !number(argv[3],100000000,&ticks)) || !ticks) return usage(2);
+        return selftest(seed,ticks);
     }
-    if (argc > 1 && !strcmp(argv[1], "--render-test")) {
-        unsigned seed = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 1337u;
-        return render_test(seed);
+    if (argc >= 2 && !strcmp(argv[1],"--render-test")) {
+        if (argc > 5 || argc == 4 || (argc > 2 && !number(argv[2],UINT32_MAX,&seed)) ||
+            (argc == 5 && (!number(argv[3],4096,&w) || !number(argv[4],2160,&h))) ||
+            w<160 || h<96) return usage(2);
+        return render_test(seed,w,h);
     }
-    if (argc > 1 && !strcmp(argv[1], "--sound-test")) {
-        return pd_sound_validate_assets(argv[0]) ? 0 : 1;
+    if (argc >= 2 && !strcmp(argv[1],"--benchmark")) {
+        if (argc == 3 || argc > 5 || (argc >= 4 && (!number(argv[2],4096,&w) ||
+            !number(argv[3],2160,&h))) || (argc==5 && !number(argv[4],100000,&frames)) ||
+            !frames || w<160 || h<96) return usage(2);
+        return benchmark(w,h,frames);
     }
-    if (argc > 1 && !strcmp(argv[1], "--version")) {
-        printf("pleb-driver 0.1.0\n");
-        return 0;
+    seed = (unsigned)time(NULL);
+    bool save = true, stats = false;
+    for (int i=1; i<argc; ++i) {
+        if (!strcmp(argv[i],"--no-save")) save = false;
+        else if (!strcmp(argv[i],"--stats")) stats = true;
+        else if (!strcmp(argv[i],"--seed") && i+1<argc) {
+            if (!number(argv[++i],UINT32_MAX,&seed)) return usage(2);
+        } else return usage(2);
     }
-    return run_interactive(argv[0]);
+    return play(seed,save,stats);
 }

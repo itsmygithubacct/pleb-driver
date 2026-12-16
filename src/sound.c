@@ -1,12 +1,12 @@
 /* Optional banked audio: four continuously controlled layers plus one-shots. */
 #include "pleb_driver.h"
-#include "pcmmix_bank.h"
+#include "kilix_game_audio.h"
+#include "tune.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static const char *const sample_names[PD_SOUND_COUNT] = {
     [PD_SOUND_ENGINE_IDLE] = "engine_idle.wav",
@@ -22,81 +22,47 @@ static const char *const sample_names[PD_SOUND_COUNT] = {
 
 static pcmmix_bank sound_bank;
 static pcmmix mixer;
-static bool mixer_started;
-static bool muted;
-static bool edge_state_ready;
-static bool previous_boost;
-static bool previous_airborne;
-static int previous_game_state;
-static int loop_handles[4] = {-1, -1, -1, -1};
-static char asset_root[768] = "assets";
+static bool mixer_started, realtime;
+static bool enabled;
+static int loop_handles[4];
+static float rpm;
+static int gear;
 
-static bool is_directory(const char *path)
+static bool load_one(const char *root, Sound id, bool report)
 {
-    return path && *path && access(path, R_OK) == 0;
-}
-
-static void sound_paths_init(const char *argv0)
-{
-    const char *override = getenv("PLEB_DRIVER_ASSETS");
-    char directory[640];
-    char candidate[768];
-    char *slash;
-
-    if (override && *override) {
-        (void)snprintf(asset_root, sizeof asset_root, "%s", override);
-        return;
-    }
-    if (is_directory("assets/sfx")) return;
-    if (!argv0 || !strchr(argv0, '/')) return;
-    (void)snprintf(directory, sizeof directory, "%s", argv0);
-    slash = strrchr(directory, '/');
-    if (!slash) return;
-    if (slash == directory) slash[1] = '\0';
-    else *slash = '\0';
-    (void)snprintf(candidate, sizeof candidate, "%s/assets", directory);
-    if (is_directory(candidate)) {
-        (void)snprintf(asset_root, sizeof asset_root, "%s", candidate);
-        return;
-    }
-    (void)snprintf(candidate, sizeof candidate,
-                   "%s/../share/pleb-driver/assets", directory);
-    if (is_directory(candidate))
-        (void)snprintf(asset_root, sizeof asset_root, "%s", candidate);
-}
-
-static bool load_one(pcmmix_bank *bank, pd_sound_id id, bool report)
-{
-    char path[1024];
-    char error[256];
-    (void)snprintf(path, sizeof path, "%s/sfx/%s", asset_root,
-                   sample_names[id]);
-    if (pcmmix_bank_load_wav(bank, (uint32_t)id, 0u, path, 1.0f, 1.0f,
-                             error, sizeof error))
-        return true;
-    if (report)
-        (void)fprintf(stderr, "invalid or missing sound: %s (%s)\n", path,
-                      error);
+    char path[4224], error[256];
+    int n = snprintf(path,sizeof path,"%s/sfx/%s",root,sample_names[id]);
+    if (n<0 || (size_t)n>=sizeof path) return false;
+    if (pcmmix_bank_load_wav(&sound_bank,id,0,path,1,1,error,sizeof error)) return true;
+    if (report) fprintf(stderr,"Invalid or missing %s (%s)\n",sample_names[id],error);
     return false;
 }
 
-bool pd_sound_init(const char *argv0)
+bool pd_sound_init(bool offline)
 {
-    pcmmix_options options;
-    bool loaded = true;
-
+    char stock[4096];
+    const char *override = getenv("PLEB_DRIVER_ASSETS");
     if (mixer_started) return true;
-    (void)pcmmix_bank_init(&sound_bank, PD_SOUND_COUNT, 0x50445256u);
-    sound_paths_init(argv0);
-    for (int id = 0; id < PD_SOUND_COUNT; ++id)
-        if (!load_one(&sound_bank, (pd_sound_id)id, false)) loaded = false;
+    realtime = !offline;
+    if (!kilix_game_data_root_from_executable(NULL,"assets","../share/pleb-driver/assets",
+                                              stock,sizeof stock)) return false;
+    bool custom = override && *override;
+    if (!pcmmix_bank_init(&sound_bank,SFX_COUNT,0x50445256u)) return false;
+    bool loaded = tune_init(&sound_bank);
+    for (int i=0; i<PD_SOUND_COUNT; ++i) {
+        if (load_one(custom ? override : stock,(Sound)i,offline)) continue;
+        /* Validation is strict. Interactive play can fall back per slot. */
+        if (offline || !custom || !load_one(stock,(Sound)i,false)) loaded = false;
+    }
+    pcmmix_options options;
     pcmmix_options_init(&options);
     options.max_voices = 20;
-    if (pcmmix_start(&mixer, &options)) {
-        mixer_started = true;
-        pcmmix_set_enabled(&mixer, !muted);
-    }
-    edge_state_ready = false;
+    options.offline = offline;
+    if (!pcmmix_start(&mixer,&options)) return false;
+    mixer_started = true;
+    enabled = !opt(OPT_MUTE) && G.focused;
+    pcmmix_set_enabled(&mixer,enabled);
+    pcmmix_set_generator(&mixer,tune_generate,NULL);
     return loaded;
 }
 
@@ -104,88 +70,105 @@ void pd_sound_shutdown(void)
 {
     if (mixer_started) pcmmix_stop(&mixer);
     mixer_started = false;
-    for (int i = 0; i < 4; ++i) loop_handles[i] = -1;
+    realtime = false;
+    memset(loop_handles,0,sizeof loop_handles);
     pcmmix_bank_clear(&sound_bank);
-    edge_state_ready = false;
+    rpm = 0;
+    gear = 0;
 }
 
-void pd_sound_emergency_stop(void)
+bool pd_sound_unavailable(void)
 {
-    /* Fatal-signal exit closes the inherited sink pipe immediately. */
+    return realtime && (!mixer_started || !pcmmix_is_running(&mixer));
 }
 
-void pd_sound_play(pd_sound_id id, float volume, float pitch)
+void pd_sound_play(Sound id, float volume, float pitch)
 {
-    if (!mixer_started || id < 0 || id >= PD_SOUND_COUNT) return;
-    (void)pcmmix_bank_play(&mixer, &sound_bank, (uint32_t)id,
-                           volume, pitch);
+    if (!mixer_started || id < 0 || id >= SFX_COUNT || !opt(OPT_EFFECTS) ||
+        opt(OPT_MUTE) || !G.focused) return;
+    pcmmix_bank_play(&mixer,&sound_bank,id,volume*opt(OPT_EFFECTS)/8.f,pitch);
 }
 
-static void set_loop(int slot, pd_sound_id id, float volume, float pitch)
+static void layer(Sound id, float volume, float pitch)
 {
-    if (!mixer_started) return;
-    if (loop_handles[slot] > 0 &&
-        pcmmix_voice_set(&mixer, loop_handles[slot], volume, pitch))
-        return;
-    loop_handles[slot] = pcmmix_bank_loop(&mixer, &sound_bank,
-                                          (uint32_t)id, volume, pitch);
+    int *handle = &loop_handles[id];
+    if (*handle>0 && pcmmix_voice_set(&mixer,*handle,volume,pitch)) return;
+    if (volume>0) *handle = pcmmix_bank_loop(&mixer,&sound_bank,id,volume,pitch);
 }
 
 void pd_sound_update(void)
 {
-    const bool driving = G.state == GS_PLAYING;
-    const float speed = clampf(G.car.speed / 215.0f, 0.0f, 1.15f);
-    const bool throttle = G.heldControls ? G.heldAccel : G.holdAccel > 0.0f;
-    const float active = driving ? 1.0f : 0.0f;
-
-    set_loop(0, PD_SOUND_ENGINE_IDLE,
-             active * (0.15f - fminf(speed, 1.0f) * 0.08f),
-             0.86f + speed * 0.20f);
-    set_loop(1, PD_SOUND_ENGINE_POWER,
-             active * (0.035f + speed * 0.20f + (throttle ? 0.055f : 0.0f)),
-             0.72f + speed * 0.45f);
-    set_loop(2, PD_SOUND_TIRE_ROLL,
-             active * (!G.car.airborne ? speed * 0.24f : 0.0f),
-             0.72f + speed * 0.50f);
-    set_loop(3, PD_SOUND_NITRO_LOOP,
-             active * (G.car.boosting ? 0.26f : 0.0f), 0.92f + speed * 0.16f);
-
-    if (!edge_state_ready) {
-        previous_boost = G.car.boosting;
-        previous_airborne = G.car.airborne;
-        previous_game_state = G.state;
-        edge_state_ready = true;
-        return;
+    if (!mixer_started) return;
+    bool live = !opt(OPT_MUTE) && G.focused;
+    if (live != enabled) {
+        pcmmix_set_enabled(&mixer,live);
+        enabled = live;
     }
-    if (driving && G.car.boosting && !previous_boost)
-        pd_sound_play(PD_SOUND_BOOST, 0.52f, 0.96f + speed * 0.12f);
-    if (driving && G.car.airborne && !previous_airborne)
-        pd_sound_play(PD_SOUND_JUMP_TAKEOFF, 0.55f, 0.95f + speed * 0.10f);
-    if (driving && !G.car.airborne && previous_airborne)
-        pd_sound_play(PD_SOUND_JUMP_LANDING, 0.72f, 0.92f + speed * 0.08f);
-    if (G.state == GS_CRASHED && previous_game_state == GS_PLAYING)
-        pd_sound_play(PD_SOUND_CRASH, 0.92f, 1.0f);
-
-    previous_boost = G.car.boosting;
-    previous_airborne = G.car.airborne;
-    previous_game_state = G.state;
+    if (!enabled) return;
+    bool driving = running();
+    float motor = driving ? opt(OPT_ENGINE)/8.f : 0;
+    float fx = driving ? opt(OPT_EFFECTS)/8.f : 0;
+    const Car *c = &G.car;
+    float speed = clampf(c->speed/60,0,1.12f);
+    /* Hysteresis keeps the revs steady near an automatic shift. */
+    static const float gears[] = {0,15,27,40,53,76};
+    if (G.phase == IDLE) gear = 0;
+    if (gear < 4 && c->speed > gears[gear+1]) ++gear;
+    if (gear > 0 && c->speed < gears[gear]-3) --gear;
+    float ratio = (c->speed-gears[gear])/(gears[gear+1]-gears[gear]);
+    float target = .72f + .088f*gear + .36f*clampf(ratio,0,1) +
+                   (c->throttle?.08f:0) + (c->airborne?.085f:0);
+    rpm += (target-rpm)*.16f;
+    layer(PD_SOUND_ENGINE_IDLE,motor*(.15f-.09f*speed),.86f+speed*.22f);
+    layer(PD_SOUND_ENGINE_POWER,motor*(.03f+.16f*speed+(c->throttle?.072f:0)),
+          fmaxf(.65f,rpm));
+    float slip = c->shoulder ? .15f : fabsf(c->steer)*.05f;
+    layer(PD_SOUND_TIRE_ROLL,c->airborne ? 0 : fx*speed*(.21f+slip),
+          (c->shoulder?.51f:.72f)+speed*.49f);
+    layer(PD_SOUND_NITRO_LOOP,c->boosting?fx*.24f:0,.92f+speed*.17f);
+    bool audition = G.menu.page == SETTINGS && menu_setting(G.menu.row) == OPT_MUSIC;
+    bool quiet = G.phase == DRIVING && !driving && !audition;
+    tune_volume(quiet ? 0u : (unsigned)opt(OPT_MUSIC),driving);
 }
 
-void pd_sound_set_muted(bool value)
+bool pd_sound_check(void)
 {
-    muted = value;
-    if (mixer_started) pcmmix_set_enabled(&mixer, !muted);
-}
-
-bool pd_sound_validate_assets(const char *argv0)
-{
-    bool valid = true;
-    pcmmix_bank validation;
-
-    (void)pcmmix_bank_init(&validation, PD_SOUND_COUNT, 1u);
-    sound_paths_init(argv0);
-    for (int id = 0; id < PD_SOUND_COUNT; ++id)
-        if (!load_one(&validation, (pd_sound_id)id, true)) valid = false;
-    pcmmix_bank_clear(&validation);
-    return valid;
+    game_init(1000,640,TOUR_SEED);
+    bool ok = pd_sound_init(true);
+    if (!ok) {
+        pd_sound_shutdown();
+        return false;
+    }
+    int16_t pcm[735];
+    int peak = 0, count = 0;
+    for (int id=0; id<SFX_COUNT; ++id) {
+        pcmmix_set_enabled(&mixer,false);
+        pcmmix_set_enabled(&mixer,true);
+        pd_sound_play((Sound)id,.85f,1);
+        bool signal = false;
+        for (int tick=0; tick<18; ++tick) {
+            pcmmix_mix_block(&mixer,pcm,ARRAY_COUNT(pcm));
+            for (int i=0; i<ARRAY_COUNT(pcm); ++i)
+                if (abs(pcm[i]) > 8) signal = true;
+        }
+        if (signal) ++count;
+        else fprintf(stderr,"Silent cue %d\n",id);
+    }
+    game_start(TOUR,TOUR_SEED);
+    for (int i=0; i<960; ++i) {
+        game_autopilot();
+        game_tick();
+        pcmmix_mix_block(&mixer,pcm,ARRAY_COUNT(pcm));
+        for (int j=0; j<ARRAY_COUNT(pcm); ++j)
+            if (abs(pcm[j])>peak) peak=abs(pcm[j]);
+    }
+    game_key('m');
+    game_tick();
+    pcmmix_mix_block(&mixer,pcm,ARRAY_COUNT(pcm));
+    for (int i=0; i<ARRAY_COUNT(pcm); ++i) if (pcm[i] != 0) ok = false;
+    ok = ok && count==SFX_COUNT && peak>100 && peak<32767;
+    printf("%s: mixer %d/%d active cues, 16 s drive peak %d, mute checked\n",
+           ok?"PASS":"FAIL",count,SFX_COUNT,peak);
+    pd_sound_shutdown();
+    return ok;
 }

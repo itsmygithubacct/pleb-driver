@@ -2,3 +2,6 @@ pleb-driver
 src/*.o
 render_*.ppm
 render_*.png
+src/*.d
+/tests/rules
+/.drive-*
